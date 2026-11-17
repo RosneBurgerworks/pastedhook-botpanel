@@ -35,14 +35,46 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const npid = require('npid');
-try {
-    const pid = npid.create('/tmp/ncat-cathook-webpanel.pid', true);
-    pid.removeOnExit();
+const panel_pid_file = '/tmp/ncat-cathook-webpanel.pid';
+
+function acquire_panel_lock() {
+    try {
+        return npid.create(panel_pid_file);
+    } catch (error) {
+        let recorded = 0;
+        try {
+            recorded = Number.parseInt(String(fs.readFileSync(panel_pid_file, 'utf8')).trim(), 10);
+        } catch (read_error) { }
+
+        if (Number.isSafeInteger(recorded) && recorded > 1) {
+            try {
+                process.kill(recorded, 0);
+                return null;
+            } catch (probe_error) {
+                if (probe_error.code === 'EPERM')
+                    return null;
+            }
+        }
+
+        console.log(`Clearing stale panel lock ${panel_pid_file} (pid ${recorded || 'unreadable'} is gone)`);
+        try {
+            fs.unlinkSync(panel_pid_file);
+        } catch (unlink_error) { }
+
+        try {
+            return npid.create(panel_pid_file);
+        } catch (retry_error) {
+            return null;
+        }
+    }
 }
-catch (error) {
+
+const panel_lock = acquire_panel_lock();
+if (!panel_lock) {
     console.log(`Webpanel already running?`);
     process.exit(1);
 }
+panel_lock.removeOnExit();
 
 const app = express();
 

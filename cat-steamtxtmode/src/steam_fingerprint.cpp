@@ -1224,6 +1224,29 @@ function_type original_or_null(const char* name)
   return next_symbol<function_type>(name);
 }
 
+// Some Steam symbols (notably GetCPUInformation) live in libtier0_s.so, which
+// Steam dlopen()s at runtime instead of listing in DT_NEEDED. dlsym(RTLD_NEXT)
+// only walks the initial link chain, so it can never see them and returns null.
+// Ask the library directly; RTLD_NOLOAD means we only find it if Steam has
+// already loaded it, and we never pull it in ourselves.
+void* dlopened_library_symbol(const char* name)
+{
+  static const char* const libraries[] = { "libtier0_s.so", "libtier0.so" };
+  for (const char* library : libraries)
+  {
+    void* handle = dlopen(library, RTLD_NOLOAD | RTLD_LAZY);
+    if (handle == nullptr)
+      continue;
+
+    void* symbol = dlsym(handle, name);
+    dlclose(handle);
+    if (symbol != nullptr)
+      return symbol;
+  }
+
+  return nullptr;
+}
+
 }
 
 bool should_synthesize_hardware()
@@ -1577,7 +1600,9 @@ const char* synthetic_nm_device_string(void* device, const char* api_name)
 const void* synthetic_cpu_information_pointer()
 {
   using function_type = const void* (*)();
-  const auto original = original_or_null<function_type>("_Z17GetCPUInformationv");
+  auto original = original_or_null<function_type>("_Z17GetCPUInformationv");
+  if (original == nullptr)
+    original = reinterpret_cast<function_type>(dlopened_library_symbol("_Z17GetCPUInformationv"));
   const void* real = original == nullptr ? nullptr : original();
   if (std::getenv("CAT_STEAM_TXTMODE_CPUINFO_DEBUG") != nullptr)
   {
@@ -1595,7 +1620,11 @@ const void* synthetic_cpu_information_pointer()
         real != nullptr ? raw[4] : 0, synthetic_enabled() ? 1 : 0);
     }
   }
-  if (!synthetic_enabled() && real != nullptr)
+  // Only ever spoof when the real implementation resolved: the fabricated
+  // CPUInformation_t below uses guessed offsets, and handing that to Steam when
+  // we could not cross-check it made Steam construct a std::string from a bad
+  // pointer and abort ("basic_string::_S_construct null not valid").
+  if (!synthetic_enabled() || real == nullptr)
   {
     return real;
   }

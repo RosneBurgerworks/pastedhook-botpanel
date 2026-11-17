@@ -21,6 +21,7 @@ if [ -z "$PROCID" ]; then
 fi
 
 STAGE_DIR="$(mktemp -d /tmp/cathook-runtime-XXXXXX)"
+trap 'rm -rf -- "$STAGE_DIR"' EXIT
 STAGE_LIB="$STAGE_DIR/libcathook.so"
 install -m 0755 "$LIB" "$STAGE_LIB"
 

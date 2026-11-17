@@ -43,7 +43,7 @@ void print_status(peer_t &peer)
 {
     std::unique_lock<boost::interprocess::interprocess_mutex> lock(peer.memory->mutex);
     std::printf("\033[1;1H\033[2J");
-    std::printf("\033[2;2H\033[1mnullhook IPC server (SimpleIPC / ogcathook-rewrite)\033[0m");
+    std::printf("\033[2;2H\033[1mpastedhook IPC server (SimpleIPC)\033[0m");
     std::printf("\033[3;4H\033[1mconnected: \033[0m%u / %u", peer.memory->peer_count, cat_ipc::max_peers);
     std::printf("\033[3;5H\033[1mcommand count: \033[0m%lu", peer.memory->command_count);
     std::printf("\033[2;8H%-2s %-5s %-12s %-21s %s\n", "ID", "PID", "SteamID", "Server IP", "Name");

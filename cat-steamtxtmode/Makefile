@@ -18,6 +18,7 @@ endif
 TARGET := $(OUTPUT_DIR)/libcatsteamtxtmode.so
 STANDALONE_TARGET := $(OUTPUT_DIR)/catsteamtxtmode
 TEST_TARGET := $(OUTPUT_DIR)/tf_linux64
+TEST_LIB := $(OUTPUT_DIR)/libcatsteamtxtmode_synthetic.so
 STANDALONE_SOURCE := src/cat_steamtxtmode_standalone.cpp
 SOURCES := $(filter-out $(STANDALONE_SOURCE),$(wildcard src/*.cpp))
 
@@ -47,8 +48,9 @@ verify: $(TARGET) $(STANDALONE_TARGET)
 	$(STANDALONE_TARGET) --help >/dev/null
 
 test: $(TARGET) tests/steam_fingerprint_test.cpp
+	$(CXX) $(ARCH_FLAGS) $(CXXFLAGS) -DCAT_STEAM_SYNTHETIC_HW_EXPORTS=1 $(LDFLAGS) -o $(TEST_LIB) $(SOURCES) $(LDLIBS)
 	$(CXX) $(ARCH_FLAGS) -O2 -std=c++23 -Wall -Wextra -Wpedantic -o $(TEST_TARGET) tests/steam_fingerprint_test.cpp -ldl
-	CAT_STEAM_TXTMODE=1 CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE=1 CAT_BOT_ID=steamtxtmode-test LD_PRELOAD="$(abspath $(TARGET))" $(TEST_TARGET)
+	CAT_STEAM_TXTMODE=1 CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE=1 CAT_BOT_ID=steamtxtmode-test LD_PRELOAD="$(abspath $(TEST_LIB))" $(TEST_TARGET)
 
 clean:
-	rm -f bin/lib64/libcatsteamtxtmode.so bin/libx64/libcatsteamtxtmode.so bin/lib64/catsteamtxtmode bin/libx64/catsteamtxtmode bin/lib64/tf_linux64 bin/libx64/tf_linux64
+	rm -f bin/lib64/libcatsteamtxtmode_synthetic.so bin/libx64/libcatsteamtxtmode_synthetic.so bin/lib64/libcatsteamtxtmode.so bin/libx64/libcatsteamtxtmode.so bin/lib64/catsteamtxtmode bin/libx64/catsteamtxtmode bin/lib64/tf_linux64 bin/libx64/tf_linux64

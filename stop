@@ -80,7 +80,7 @@ is_panel_process() {
     local cwd="$1"
     local cmd="$2"
     case "$cwd" in
-        */botpanel/catbot-ipc-web-panel-main)
+        */catbot-ipc-web-panel-main)
             [[ "$cmd" == bash\ ./run.sh* || "$cmd" == /bin/bash\ ./run.sh* ||
                "$cmd" == *"/node app.js "* || "$cmd" == *"/node app.js" ]]
             ;;
@@ -99,7 +99,7 @@ is_ipc_process() {
 
 is_bot_process() {
     case "$1" in
-        *--private=*/botpanel/user_instances/*) return 0 ;;
+        *--private=*/user_instances/*) return 0 ;;
         *) return 1 ;;
     esac
 }

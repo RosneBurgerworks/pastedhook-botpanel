@@ -81,6 +81,7 @@ const STEAM_OVERLAY = process.env.CAT_STEAM_OVERLAY === '1' || process.env.CAT_S
 const STEAM_OVERLAY_ROOT = process.env.CAT_STEAM_OVERLAY_DIR || '/opt/cathook/steam-overlays';
 const STEAM_OVERLAY_PRIVATE_DIRS = ['appcache', 'config', 'logs', 'steamapps', 'steamapps_old', 'userdata'];
 const CATHOOK_ATTACH_DELAY_SECONDS = Number.parseInt(process.env.CATHOOK_ATTACH_DELAY_SECONDS || '0', 10);
+const DEBUG_INJECTION = process.env.CAT_DEBUG_INJECTION === '1';
 const TF2_LAUNCH_MODE = (process.env.CAT_TF2_LAUNCH_MODE || 'direct').toLowerCase();
 const PER_BOT_X_DISPLAY = process.env.CAT_PER_BOT_X_DISPLAY === '1' || config.per_bot_x_display === true;
 const PER_BOT_X_DISPLAY_BASE_VALUE = Number.parseInt(process.env.CAT_PER_BOT_X_DISPLAY_BASE || String(config.per_bot_x_display_base || '1000'), 10);
@@ -97,8 +98,17 @@ const HEADLESS_STEAM_GRAPHICS = !VISIBLE_WINDOWS && process.env.CAT_STEAM_HEADLE
 const HEADLESS_STEAM_GRAPHICS_FIREJAIL_ENV = HEADLESS_STEAM_GRAPHICS ? '--env=LIBGL_ALWAYS_SOFTWARE=1 --env=GALLIUM_DRIVER=llvmpipe --env=MESA_LOADER_DRIVER_OVERRIDE=llvmpipe --env=__GLX_VENDOR_LIBRARY_NAME=mesa --env=VK_ICD_FILENAMES=/dev/null --env=DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 --env=DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1' : '';
 const HEADLESS_STEAM_GRAPHICS_ASSIGNMENTS = HEADLESS_STEAM_GRAPHICS ? 'LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe __GLX_VENDOR_LIBRARY_NAME=mesa VK_ICD_FILENAMES=/dev/null DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1' : '';
 const LAVAPIPE_VK_ICD = process.env.CAT_LAVAPIPE_VK_ICD || '/usr/share/vulkan/icd.d/lvp_icd.json';
+const DXVK_LOG_LEVEL = process.env.CAT_DXVK_LOG_LEVEL || 'none';
+
+function lavapipe_vulkan_assignments() {
+    if (fs.existsSync(LAVAPIPE_VK_ICD))
+        return `VK_ICD_FILENAMES=${LAVAPIPE_VK_ICD} VK_DRIVER_FILES=${LAVAPIPE_VK_ICD} `;
+
+    console.log(`[WARNING] Vulkan ICD ${LAVAPIPE_VK_ICD} is missing; install the lavapipe software driver (vulkan-swrast on Arch, mesa-vulkan-drivers on Debian) or set CAT_LAVAPIPE_VK_ICD. Leaving the host Vulkan driver in place so TF2 can still open a window; bots will render on the GPU instead of in software.`);
+    return '';
+}
 const GAME_GRAPHICS_ASSIGNMENTS = TEXTMODE_GAME
-    ? `LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe __GLX_VENDOR_LIBRARY_NAME=mesa SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11 VK_ICD_FILENAMES=${LAVAPIPE_VK_ICD} VK_DRIVER_FILES=${LAVAPIPE_VK_ICD} DXVK_NUM_COMPILER_THREADS=1 DXVK_LOG_LEVEL=none DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`
+    ? `LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe __GLX_VENDOR_LIBRARY_NAME=mesa SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11 ${lavapipe_vulkan_assignments()}DXVK_NUM_COMPILER_THREADS=1 DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL} DISABLE_VK_LAYER_VALVE_steam_overlay_1=1 DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`
     : HEADLESS_STEAM_GRAPHICS_ASSIGNMENTS;
 const STEAM_NOGRAPHICS_RENDERER_ENV = STEAM_TXTMODE_ENABLED
     ? '--env=LP_NUM_THREADS=1 --env=GALLIUM_NUM_THREADS=1 --env=vblank_mode=0'
@@ -126,11 +136,23 @@ const FIREJAIL_PRIVATE_DEV = process.env.CAT_FIREJAIL_PRIVATE_DEV === '1';
 const FIREJAIL_PRIVATE_DEV_FLAG = FIREJAIL_PRIVATE_DEV ? '--private-dev' : '--read-write=/dev/shm';
 const FIREJAIL_NET = process.env.CAT_FIREJAIL_NET === '0' ? '' : (process.env.CAT_FIREJAIL_NET || '--net=catbotbr');
 
+// Uplink the per-bot netns is NATed out of. Normally the VPN tunnel that
+// start's ensure_vpn_active exported; with --nonordvpnrisk, the host's
+// default route. Validated because it is interpolated into a shell script.
+function bot_uplink_interface() {
+    const name = process.env.CATHOOK_NET_INTERFACE || get_default_network_interface();
+    if (!name || name.length > 15 || !/^[A-Za-z0-9._@:-]+$/.test(name))
+        throw new Error(`no usable uplink interface for bot NAT (got ${JSON.stringify(name)}); set CATHOOK_NET_INTERFACE`);
+
+    return name;
+}
+
 function ensure_bot_netns(botid) {
     const id = Number(botid);
     if (!Number.isSafeInteger(id) || id < 1 || id > 200)
         throw new Error(`invalid bot id for netns: ${botid}`);
 
+    const uplink = bot_uplink_interface();
     const script = `set -eu
 NS=catbotns${id}
 VETH=veth${id}
@@ -151,9 +173,9 @@ if ! ip netns exec "$NS" ip link show lo >/dev/null 2>&1; then
   ip netns exec "$NS" ip route add default via "$ADDR"
 fi
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
-iptables -t nat -C POSTROUTING -s "$PEER/32" -o nordlynx -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s "$PEER/32" -o nordlynx -j MASQUERADE
-iptables -C FORWARD -i "$VETH" -o nordlynx -j ACCEPT 2>/dev/null || iptables -I FORWARD -i "$VETH" -o nordlynx -j ACCEPT
-iptables -C FORWARD -i nordlynx -o "$VETH" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -i nordlynx -o "$VETH" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -C POSTROUTING -s "$PEER/32" -o ${uplink} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s "$PEER/32" -o ${uplink} -j MASQUERADE
+iptables -C FORWARD -i "$VETH" -o ${uplink} -j ACCEPT 2>/dev/null || iptables -I FORWARD -i "$VETH" -o ${uplink} -j ACCEPT
+iptables -C FORWARD -i ${uplink} -o "$VETH" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -i ${uplink} -o "$VETH" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 `;
     child_process.execSync(script, { stdio: ['ignore', 'pipe', 'pipe'] });
 }
@@ -161,7 +183,39 @@ const LAUNCH_OPTIONS_STEAM = `env -u LD_PRELOAD firejail %DNS% %NETWORK% --nopro
 const LAUNCH_OPTIONS_STEAM_RESET = 'env -u LD_PRELOAD firejail --net=none --noprofile --private="%HOME%" --read-write=/dev/shm --read-write=/opt/cathook --read-write=/opt/catbot-shared-steam --read-write=/opt/steamapps --env=LD_LIBRARY_PATH=%STEAM_LD_LIBRARY_PATH% %STEAM% --reset'
 const LAUNCH_OPTIONS_STEAM_WITH_HARDWARE = LAUNCH_OPTIONS_STEAM;
 const GAME_CORE_DUMP_PREFIX = process.env.CAT_GAME_CORE_DUMPS === '1' ? 'ulimit -c unlimited; ' : '';
-const LAUNCH_OPTIONS_GAME = `firejail --join=%JAILNAME% bash -c '${GAME_CORE_DUMP_PREFIX}cd "%GAMEPATH%" && %RUNTIME_PREFIX% ${GAME_GRAPHICS_ASSIGNMENTS} ${textmode_allocator_assignments} SteamAppId=440 SteamGameId=440 SteamOverlayGameId=440 SteamEnv=1 CATHOOK_ROOT="%CATHOOK_ROOT%" CATHOOK_ROOT_DIR="%CATHOOK_ROOT%" CATHOOK_AUTO_ATTACH=1 CATHOOK_ATTACH_DELAY_SECONDS=%CATHOOK_ATTACH_DELAY_SECONDS% CAT_BOT_ID="%BOT_ID%" CAT_BOT_NAME="%BOT_NAME%" CAT_STEAM_TXTMODE_HARDWARE_SEED="%HARDWARE_SEED%" CAT_STEAMID32=%STEAMID32% DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/cat-disabled-dbus" DONT_BREAK_ON_ASSERT=1 LD_PRELOAD=%LD_PRELOAD% DISPLAY=%DISPLAY% XAUTHORITY="%XAUTHORITY%" PULSE_SERVER="unix:/tmp/pulse.sock" %GAME_BINARY% -steam -game tf ${GAME_WINDOW_OPTIONS} -novid -nojoy -nomessagebox -nominidumps -nohltv -nobreakpad -noquicktime -precachefontchars -particles 1 -snoforceformat -softparticlesdefaultoff ${GAME_MODE_OPTIONS} -forcenovsync +volume 0 -noqueuedpacketprocessing -limitvsconst -nocrashdialog -noipx -threads 1 %GAME_PORT_OPTIONS% -nosteamcontroller -low +fps_max 30'`
+function game_low_priority() {
+    if (process.env.CAT_GAME_LOW_PRIORITY === '0')
+        return false;
+    if (process.env.CAT_GAME_LOW_PRIORITY === '1')
+        return true;
+
+    return config.game_low_priority !== false;
+}
+
+function game_fps_max() {
+    const raw = process.env.CAT_GAME_FPS_MAX !== undefined && process.env.CAT_GAME_FPS_MAX !== ''
+        ? process.env.CAT_GAME_FPS_MAX
+        : config.game_fps_max;
+    const value = Number.parseInt(String(raw).trim(), 10);
+    if (!Number.isSafeInteger(value) || value < 0)
+        return 30;
+
+    return value;
+}
+
+function game_perf_options() {
+    const options = [];
+    if (game_low_priority())
+        options.push('-low');
+
+    const fps = game_fps_max();
+    if (fps > 0)
+        options.push(`+fps_max ${fps}`);
+
+    return options.join(' ');
+}
+
+const LAUNCH_OPTIONS_GAME = `firejail --join=%JAILNAME% bash -c '${GAME_CORE_DUMP_PREFIX}cd "%GAMEPATH%" && %RUNTIME_PREFIX% ${GAME_GRAPHICS_ASSIGNMENTS} ${textmode_allocator_assignments} SteamAppId=440 SteamGameId=440 SteamOverlayGameId=440 SteamEnv=1 CATHOOK_ROOT="%CATHOOK_ROOT%" CATHOOK_ROOT_DIR="%CATHOOK_ROOT%" CATHOOK_AUTO_ATTACH=1 CATHOOK_ATTACH_DELAY_SECONDS=%CATHOOK_ATTACH_DELAY_SECONDS% CAT_BOT_ID="%BOT_ID%" CAT_BOT_NAME="%BOT_NAME%" CAT_STEAM_TXTMODE_HARDWARE_SEED="%HARDWARE_SEED%" CAT_STEAMID32=%STEAMID32% DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/cat-disabled-dbus" DONT_BREAK_ON_ASSERT=1 LD_PRELOAD=%LD_PRELOAD% DISPLAY=%DISPLAY% XAUTHORITY="%XAUTHORITY%" PULSE_SERVER="unix:/tmp/pulse.sock" %GAME_BINARY% -steam -game tf ${GAME_WINDOW_OPTIONS} -novid -nojoy -nomessagebox -nominidumps -nohltv -nobreakpad -noquicktime -precachefontchars -particles 1 -snoforceformat -softparticlesdefaultoff ${GAME_MODE_OPTIONS} -forcenovsync +volume 0 -noqueuedpacketprocessing -limitvsconst -nocrashdialog -noipx -threads 1 %GAME_PORT_OPTIONS% -nosteamcontroller %GAME_PERF_OPTIONS%'`
 const LAUNCH_OPTIONS_GAME_WITH_HARDWARE = LAUNCH_OPTIONS_GAME.replace(
     'CAT_BOT_ID="%BOT_ID%"',
     `CAT_BOT_ID="%BOT_ID%" CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE=${STEAM_TXTMODE_SYNTHETIC_HARDWARE}`,
@@ -304,6 +358,16 @@ function clearSourceLockFiles() {
 
 function shell_quote(value) {
     return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+// The game log stream truncates on every relaunch, so a crashed launch's output is
+// destroyed by the next start - during a crash loop that happens within seconds.
+// Keep exactly one generation so the crash that caused the restart stays readable.
+function rotate_previous_log(log_path) {
+    try {
+        if (fs.statSync(log_path).size > 0)
+            fs.renameSync(log_path, log_path + '.prev');
+    } catch (error) { }
 }
 
 function log_file_tail(file_path, line_count) {
@@ -749,15 +813,19 @@ function steam_preload_value() {
     return ordered_entries.join(":");
 }
 
-function cathook_textmode_library() {
-    const candidates = [
+function cathook_textmode_library_candidates() {
+    return unique_paths([
         path.join(CATHOOK_ROOT, 'bin/libcathooktextmode.so'),
         '/opt/cathook/bin/libcathooktextmode.so',
         path.join(CATHOOK_ROOT, 'bin/libcathook-textmode.so'),
         '/opt/cathook/bin/libcathook-textmode.so'
-    ];
+    ]);
+}
 
-    for (const candidate of unique_paths(candidates)) {
+function cathook_textmode_library() {
+    const candidates = cathook_textmode_library_candidates();
+
+    for (const candidate of candidates) {
         if (fs.existsSync(candidate))
             return candidate;
     }
@@ -765,13 +833,17 @@ function cathook_textmode_library() {
     return candidates[0];
 }
 
-function cathook_graphical_library() {
-    const candidates = [
+function cathook_graphical_library_candidates() {
+    return unique_paths([
         path.join(CATHOOK_ROOT, 'bin/libcathook.so'),
         '/opt/cathook/bin/libcathook.so'
-    ];
+    ]);
+}
 
-    for (const candidate of unique_paths(candidates)) {
+function cathook_graphical_library() {
+    const candidates = cathook_graphical_library_candidates();
+
+    for (const candidate of candidates) {
         if (fs.existsSync(candidate))
             return candidate;
     }
@@ -781,6 +853,31 @@ function cathook_graphical_library() {
 
 function cathook_game_library() {
     return TEXTMODE_GAME ? cathook_textmode_library() : cathook_graphical_library();
+}
+
+function cathook_game_library_candidates() {
+    return TEXTMODE_GAME ? cathook_textmode_library_candidates() : cathook_graphical_library_candidates();
+}
+
+// Size/mode/mtime of a staged library or shm file, for injection diagnostics.
+function describe_library_file(file_path) {
+    try {
+        const stat = fs.statSync(file_path);
+        return `bytes=${stat.size} mode=${(stat.mode & 0o7777).toString(8)} mtime=${new Date(stat.mtimeMs).toISOString()}`;
+    } catch (error) {
+        return `unavailable (${error.code || error.message})`;
+    }
+}
+
+// Lines from a game log that explain why a preload did or did not take effect.
+function injection_log_matches(file_path, line_count) {
+    const text = read_file_tail(file_path, 262144);
+    if (!text)
+        return '';
+
+    const pattern = /cathook|dlopen|LD_PRELOAD|ld\.so|cannot open shared object|undefined symbol|wrong ELF class/i;
+    const lines = text.split(/\r?\n/).filter((line) => pattern.test(line));
+    return lines.slice(-line_count).map((line) => `    ${line.trim()}`).join('\n');
 }
 
 function path_is_inside(child_path, parent_path) {
@@ -2110,6 +2207,8 @@ class Bot extends EventEmitter {
         this.gameStarted = 0;
         this.gamePid = -1;
         this.gamePreloadLibrary = null;
+        this.time_game_spawned = 0;
+        this.injection_jail_preload_path = null;
         this.xauthorityPath = BOT_XAUTHORITY;
         this.gdbSnapshotRunning = false;
         this.time_steamwebhelper_cleanup = 0;
@@ -2193,6 +2292,13 @@ class Bot extends EventEmitter {
 
     log(message) {
         console.log(`[${timestamp('HH:mm:ss')}][${this.name}][${this.state}] ${message}`);
+    }
+
+    debug(message) {
+        if (!DEBUG_INJECTION)
+            return;
+
+        this.log(`[debug] ${message}`);
     }
 
     shouldSetupSteamapps() {
@@ -3371,7 +3477,7 @@ class Bot extends EventEmitter {
     game_dependency_check_command(game_launch_path) {
         const runtime_script = this.nativeSteam ? null : this.steamRuntimeScript();
         const runtime_path_command = runtime_script
-            ? `"${bash_double_quote_escape(runtime_script)}" printenv LD_LIBRARY_PATH 2>/dev/null`
+            ? `"${bash_double_quote_escape(runtime_script)}" printenv LD_LIBRARY_PATH 2>/dev/null || true`
             : 'printf %s "${LD_LIBRARY_PATH:-}"';
         const escaped_game_path = bash_double_quote_escape(game_launch_path);
 
@@ -3386,6 +3492,7 @@ class Bot extends EventEmitter {
         try {
             const ldd_output = child_process.execFileSync('bash', ['-lc', this.game_dependency_check_command(game_launch_path)], {
                 encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
                 env: Object.assign({}, process.env, this.spawnOptions.env)
             });
             const missing_libraries = [...ldd_output.matchAll(/^\s*(\S+)\s+=>\s+not found\s*$/gm)].map((match) => match[1]);
@@ -3396,7 +3503,20 @@ class Bot extends EventEmitter {
             this.log('Install missing runtime libraries with ./install-deps or botpanel/start, then restart the panel.');
             return false;
         } catch (error) {
-            this.log(`[ERROR] TF2 dependency check failed: ${error.message}`);
+            // execFileSync throws on a non-zero exit and error.message is only
+            // "Command failed: bash -lc ...". The reason lives in stderr, which was
+            // being discarded, leaving the failure that stops the bot unexplainable.
+            const status = error.status === undefined || error.status === null ? '' : ` exit=${error.status}`;
+            this.log(`[ERROR] TF2 dependency check failed${status}: ${error.message.split('\n')[0]}`);
+
+            for (const [stream_name, stream] of [['stderr', error.stderr], ['stdout', error.stdout]]) {
+                const text = stream === undefined || stream === null ? '' : String(stream).trimEnd();
+                if (!text)
+                    continue;
+
+                const tail = text.split(/\r?\n/).slice(-12).map((line) => `    ${line}`).join('\n');
+                this.log(`  dependency check ${stream_name}:\n${tail}`);
+            }
             return false;
         }
     }
@@ -3765,19 +3885,39 @@ class Bot extends EventEmitter {
         if (!self.ensure_account_loaded())
             return false;
 
+        const swept_preloads = [];
         try {
             for (const entry of fs.readdirSync(this.home)) {
-                if (/^\.gl.{6}$/.test(entry))
-                    try { fs.unlinkSync(path.join(this.home, entry)); } catch (error) { }
+                if (/^\.gl.{6}$/.test(entry)) {
+                    try {
+                        fs.unlinkSync(path.join(this.home, entry));
+                        swept_preloads.push(entry);
+                    } catch (error) { }
+                }
             }
         } catch (error) { }
+        if (swept_preloads.length)
+            self.debug(`Swept ${swept_preloads.length} stale preload copies from ${this.home}: ${swept_preloads.join(', ')}`);
 
         var filename = path.join(this.home, `.gl${makeid(6)}`);
         const source_library = cathook_game_library();
-        fs.copyFileSync(source_library, filename);
-        fs.chmodSync(filename, 0o755);
-        fs.chownSync(filename, USER.uid, USER.uid);
+        if (!fs.existsSync(source_library)) {
+            self.log(`[ERROR] cathook library not found (textmode=${TEXTMODE_GAME ? 1 : 0}); tried: ${cathook_game_library_candidates().join(', ')}`);
+            self.request_restart('cathook library missing');
+            return false;
+        }
+        self.debug(`Source library ${source_library} (${describe_library_file(source_library)}) textmode=${TEXTMODE_GAME ? 1 : 0}`);
+        try {
+            fs.copyFileSync(source_library, filename);
+            fs.chmodSync(filename, 0o755);
+            fs.chownSync(filename, USER.uid, USER.uid);
+        } catch (error) {
+            self.log(`[ERROR] Failed to stage cathook preload ${source_library} -> ${filename}: ${error.message}`);
+            self.request_restart('cathook preload staging failed');
+            return false;
+        }
         self.gamePreloadLibrary = filename;
+        self.debug(`Staged preload ${filename} (${describe_library_file(filename)}) owner_uid=${USER.uid}`);
 
         clearSourceLockFiles();
         if (!self.repairSteamSdk64()) {
@@ -3807,7 +3947,14 @@ class Bot extends EventEmitter {
             return false;
         }
 
-        const game_preload = preload_value(self.sandboxHomePath(filename));
+        const sandbox_preload_path = self.sandboxHomePath(filename);
+        if (!path_is_inside(filename, self.home)) {
+            self.log(`[WARNING] Preload ${filename} is not inside bot home ${self.home}; LD_PRELOAD will point at a path that does not exist inside the jail and cathook cannot load`);
+        }
+        self.debug(`Preload path host=${filename} jail=${sandbox_preload_path} bot_home=${self.home} sandbox_home=${USER.home}`);
+        const game_preload = preload_value(sandbox_preload_path);
+        self.injection_jail_preload_path = sandbox_preload_path;
+        self.debug(`LD_PRELOAD=${game_preload} (STEAM_LD_PRELOAD=${process.env.STEAM_LD_PRELOAD || '<unset>'})`);
         const steamid32 = self.steamid32FromSteamState() || '';
         if (!steamid32) {
             self.log(`SteamID32 for ${self.account.login} is not available from Steam state yet; delaying TF2 launch until Steam is logged in.`);
@@ -3840,7 +3987,7 @@ class Bot extends EventEmitter {
                 `LD_PRELOAD="${bash_double_quote_escape(game_preload)}"`,
                 textmode_allocator_assignments,
                 `%command%`,
-                `-steam -game tf ${GAME_WINDOW_OPTIONS} -novid -nojoy -noipx -nomessagebox -nominidumps -nohltv -nobreakpad -reuse -noquicktime -precachefontchars -particles 1 -snoforceformat -softparticlesdefaultoff ${GAME_MODE_OPTIONS} -forcenovsync +fps_max 30 ${game_port_launch_options}`
+                `-steam -game tf ${GAME_WINDOW_OPTIONS} -novid -nojoy -noipx -nomessagebox -nominidumps -nohltv -nobreakpad -reuse -noquicktime -precachefontchars -particles 1 -snoforceformat -softparticlesdefaultoff ${GAME_MODE_OPTIONS} -forcenovsync ${game_perf_options()} ${game_port_launch_options}`
             ].join(' ');
 
             if (!self.setSteamTf2LaunchOptions(steamid32, steam_tf2_launch_options)) {
@@ -3850,6 +3997,8 @@ class Bot extends EventEmitter {
         }
         try { self.disableSteamOverlayInLocalConfig(steamid32); } catch (error) { }
         self.log(`Launching TF2 mode=${TF2_LAUNCH_MODE} from ${game_launch_path} binary=${game_binary} source_library=${source_library} attach_delay_seconds=${CATHOOK_ATTACH_DELAY_SECONDS} preload=${game_preload}`);
+        self.time_game_spawned = Date.now();
+        self.debug(`IPC shm ${HOST_IPC_SHM} (${describe_library_file(HOST_IPC_SHM)}) jail=${self.name} display=${self.botDisplay || BOT_DISPLAY}`);
         try {
             inject_ipc_into_jail_once(self.name);
         } catch (error) {
@@ -3866,6 +4015,7 @@ class Bot extends EventEmitter {
             .replace("%STEAMID32%", steamid32)
             .replace("%HARDWARE_SEED%", bash_double_quote_escape(STEAM_TXTMODE_HARDWARE_SEED))
             .replace("%GAME_PORT_OPTIONS%", game_port_launch_options)
+            .replace("%GAME_PERF_OPTIONS%", () => game_perf_options())
             // Firejail jail name used by this users steam
             .replace("%JAILNAME%", self.name)
             // cathook
@@ -3889,7 +4039,9 @@ class Bot extends EventEmitter {
         game_process.stderr.on('error', (error) => {
             self.log(`[ERROR] Game stderr error: ${error.message}`);
         });
-        self.logGame = fs.createWriteStream('./logs/' + self.name + '.game.log');
+        const game_log_path = './logs/' + self.name + '.game.log';
+        rotate_previous_log(game_log_path);
+        self.logGame = fs.createWriteStream(game_log_path);
         self.logGame.on('error', (err) => { self.log(`error on logGame pipe: ${err}`) });
         game_process.stdout.pipe(self.logGame);
         game_process.stderr.pipe(self.logGame);
@@ -4019,6 +4171,21 @@ class Bot extends EventEmitter {
             this.state = STATE.STARTING;
         delete this.procFirejailGame;
         this.game_kill_requested_pid = 0;
+    }
+
+    log_injection_failure_diagnostics() {
+        const elapsed = this.time_game_spawned ? Math.floor((Date.now() - this.time_game_spawned) / 1000) : 0;
+        this.log(`[WARNING] No IPC peer ${elapsed}s after launch: cathook never registered. Injection state:`);
+        this.log(`  staged preload (host): ${this.gamePreloadLibrary || '<none>'} (${this.gamePreloadLibrary ? describe_library_file(this.gamePreloadLibrary) : 'not staged'})`);
+        this.log(`  LD_PRELOAD (in jail):  ${this.injection_jail_preload_path || '<unknown>'}`);
+        this.log(`  IPC shm:               ${HOST_IPC_SHM} (${describe_library_file(HOST_IPC_SHM)})`);
+
+        const game_log = './logs/' + this.name + '.game.log';
+        const matches = injection_log_matches(game_log, 12);
+        if (matches)
+            this.log(`  loader lines from ${game_log}:\n${matches}`);
+        else
+            this.log(`  no cathook/dlopen/loader lines in ${game_log}`);
     }
 
     snapshot_cathook_log() {
@@ -4748,7 +4915,10 @@ class Bot extends EventEmitter {
         if (this.adopt_runtime_processes(processes, children_by_parent)) {
             this.ipcID = Number(id);
             if (!this.ipcState) {
-                this.log(`Assigned IPC ID ${id}`);
+                const injected_after = this.time_game_spawned
+                    ? ` ${((Date.now() - this.time_game_spawned) / 1000).toFixed(1)}s after launch`
+                    : '';
+                this.log(`Assigned IPC ID ${id} (cathook injected${injected_after}, game pid=${data.pid || 0})`);
                 this.schedule_steamwebhelper_cleanup();
             }
             this.ipcLastHeartbeat = data.heartbeat || 0;
@@ -4941,6 +5111,7 @@ class Bot extends EventEmitter {
                                 this.mark_restart_healthy(time);
                                 this.run_steamwebhelper_cleanup_if_ready(time);
                             } else if (this.time_ipcState && time > this.time_ipcState) {
+                                this.log_injection_failure_diagnostics();
                                 this.killGame('IPC state timeout before first heartbeat');
                                 this.time_ipcState = 0;
                             }
@@ -4983,7 +5154,7 @@ class Bot extends EventEmitter {
                             const queue_index = this.manager.start_queue_index(this);
                             const queue_head = this.manager.start_lane.length ? this.manager.start_lane[0].name : 'none';
                             const steam_boots = this.manager.count_active_steam_boots();
-                            const steam_boot_max = this.manager.max_steam_boots();
+                            const steam_boot_max = max_steam_boots();
                             const blocked_by = steam_boots >= steam_boot_max ? 'steam boot slots full' : 'start slots full';
                             this.log(`Waiting for start lane position ${queue_index + 1}/${this.manager.start_lane.length}, head=${queue_head}, ${blocked_by}, active=${this.manager.count_active_starts()}/${max_concurrent_bots()}`);
                         } else if (!this.account)

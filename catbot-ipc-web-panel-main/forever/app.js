@@ -62,7 +62,7 @@ function set_config_value(option, raw_value) {
 		return value;
 	}
 
-	if (option === 'auto_restart_steam_if_not_logged_within') {
+	if (option === 'auto_restart_steam_if_not_logged_within' || option === 'game_fps_max') {
 		const value = parse_nonnegative_integer(raw_value);
 		if (value === null)
 			return null;

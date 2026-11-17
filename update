@@ -6,7 +6,7 @@ repo_root="$script_dir"
 web_panel_root="$script_dir/catbot-ipc-web-panel-main"
 ipc_server_root="$script_dir/catbot-ipc-server-main"
 database_root="$script_dir/catbot-database"
-nullhook_url="${CAT_NULLHOOK_URL:-https://github.com/sourceassembly/nullhook}"
+pastedhook_url="${CAT_PASTEDHOOK_URL:-https://codeberg.org/HappyKuro/pastedhook}"
 install_root="${CATHOOK_ROOT:-/opt/cathook}"
 steamapps_detect_log="${CAT_STEAMAPPS_DETECT_LOG:-/tmp/cat-steamapps-detect.log}"
 shared_steamapps="/opt/steamapps"
@@ -15,14 +15,14 @@ usage() {
     cat <<'EOF'
 Usage: ./update [--dev|--no-update]
 
-Pulls this panel repo, updates/clones nullhook, builds textmode, installs
+Pulls this panel repo, updates/clones pastedhook, builds textmode, installs
 libcathook into CATHOOK_ROOT, rebuilds the IPC server and web panel.
 
   --dev / --no-update   Skip git pulls and navmesh updates; still build.
 
 Environment:
-  CATHOOK_SRC / NULLHOOK_SRC   Existing nullhook tree (otherwise ./nullhook)
-  CAT_NULLHOOK_URL             Clone URL (default sourceassembly/nullhook)
+  CATHOOK_SRC / PASTEDHOOK_SRC   Existing pastedhook tree (otherwise ./pastedhook)
+  CAT_PASTEDHOOK_URL             Clone URL (default rosneburgerworks/pastedhook)
   CATHOOK_ALLOW_DISCARD=1      Allow discarding local tracked changes
   CATHOOK_ROOT=/opt/cathook
   CAT_UPDATE_HOST_NAVMESHES=1
@@ -216,22 +216,22 @@ update_panel_repo() {
     fi
 }
 
-nullhook_tree_ok() {
+pastedhook_tree_ok() {
     [ -n "${1:-}" ] && [ -f "$1/CMakeLists.txt" ]
 }
 
-find_nullhook_src() {
+find_pastedhook_src() {
     local candidate=""
     for candidate in \
-        "${NULLHOOK_SRC:-}" \
+        "${PASTEDHOOK_SRC:-}" \
         "${CATHOOK_SRC:-}" \
-        "$script_dir/nullhook" \
-        "$script_dir/../nullhook" \
+        "$script_dir/pastedhook" \
+        "$script_dir/../pastedhook" \
         "$script_dir/../ogcathook-rewrite" \
         /home/sex/ogcathook-rewrite \
         /run/media/sex/Nowy/coding/github/ogcathook-rewrite
     do
-        if nullhook_tree_ok "$candidate"; then
+        if pastedhook_tree_ok "$candidate"; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -239,38 +239,38 @@ find_nullhook_src() {
     return 1
 }
 
-ensure_nullhook_src() {
+ensure_pastedhook_src() {
     local src=""
-    if src="$(find_nullhook_src)"; then
-        if [ "$src" != "$script_dir/nullhook" ] && [ ! -e "$script_dir/nullhook" ]; then
-            ln -s "$src" "$script_dir/nullhook"
-            echo "Linked $script_dir/nullhook -> $src"
+    if src="$(find_pastedhook_src)"; then
+        if [ "$src" != "$script_dir/pastedhook" ] && [ ! -e "$script_dir/pastedhook" ]; then
+            ln -s "$src" "$script_dir/pastedhook"
+            echo "Linked $script_dir/pastedhook -> $src"
         fi
         printf '%s\n' "$src"
         return 0
     fi
-    echo "Cloning nullhook into $script_dir/nullhook"
-    git clone --recurse-submodules "$nullhook_url" "$script_dir/nullhook"
-    printf '%s\n' "$script_dir/nullhook"
+    echo "Cloning pastedhook into $script_dir/pastedhook"
+    git clone --recurse-submodules "$pastedhook_url" "$script_dir/pastedhook"
+    printf '%s\n' "$script_dir/pastedhook"
 }
 
-update_nullhook_src() {
+update_pastedhook_src() {
     local src="$1"
     if is_dev_mode; then
-        echo "Dev mode; skipping nullhook git pull ($src)."
+        echo "Dev mode; skipping pastedhook git pull ($src)."
         return
     fi
-    echo "Updating nullhook at $src"
+    echo "Updating pastedhook at $src"
     pull_git_tree "$src"
 }
 
-build_and_install_nullhook() {
+build_and_install_pastedhook() {
     local src="$1"
     local jobs build_dir so
     jobs="$(nproc 2>/dev/null || echo 4)"
     build_dir="$src/build"
 
-    echo "Building nullhook textmode ($src)..."
+    echo "Building pastedhook textmode ($src)..."
     if [ ! -f "$build_dir/CMakeCache.txt" ] || ! grep -q '^Visuals_DrawType:STRING=Textmode$' "$build_dir/CMakeCache.txt" 2>/dev/null; then
         cmake -S "$src" -B "$build_dir" -DVisuals_DrawType=Textmode -DEnableIPC=1
     fi
@@ -284,7 +284,7 @@ build_and_install_nullhook() {
         fi
     done
     if [ -z "$so" ]; then
-        echo "nullhook build produced no libcathook.so" >&2
+        echo "pastedhook build produced no libcathook.so" >&2
         exit 1
     fi
 
@@ -296,7 +296,7 @@ build_and_install_nullhook() {
 }
 
 build_ipc_server() {
-    echo "Building nullhook IPC server..."
+    echo "Building pastedhook IPC server..."
     make -C "$ipc_server_root"
 }
 
@@ -506,11 +506,6 @@ if [ "$(uname -s)" != "Linux" ]; then
     exit 1
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
-    echo "Run this script as your normal Linux user, not root." >&2
-    exit 1
-fi
-
 if [ ! -d "$web_panel_root" ] || [ ! -d "$ipc_server_root" ]; then
     echo "Missing bundled panel directories. Expected:" >&2
     echo "  $web_panel_root" >&2
@@ -520,10 +515,10 @@ fi
 
 update_panel_repo "$@"
 install_build_dependencies
-nullhook_src="$(ensure_nullhook_src)"
-update_nullhook_src "$nullhook_src"
-install_cathook_dependencies "$nullhook_src"
-build_and_install_nullhook "$nullhook_src"
+pastedhook_src="$(ensure_pastedhook_src)"
+update_pastedhook_src "$pastedhook_src"
+install_cathook_dependencies "$pastedhook_src"
+build_and_install_pastedhook "$pastedhook_src"
 build_ipc_server
 build_web_panel
 prepare_botpanel_state
@@ -532,5 +527,5 @@ update_navmeshes
 fix_runtime_permissions_once
 
 echo
-echo "Done. nullhook: $nullhook_src"
+echo "Done. pastedhook: $pastedhook_src"
 echo "Start the panel with ./start"

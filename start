@@ -23,6 +23,38 @@ for system_path_entry in /usr/local/sbin /usr/sbin /sbin; do
 done
 export PATH
 
+allow_no_vpn="${CAT_ALLOW_NO_VPN:-0}"
+
+usage() {
+    cat <<'EOF'
+Usage: ./start [--nonordvpnrisk] [--help]
+
+  --nonordvpnrisk   Start the bots without NordVPN. Bot traffic is NATed out
+                    the host's default route instead of a VPN tunnel, so the
+                    host's real IP address is exposed to Steam and to every
+                    game server the bots join. Same as CAT_ALLOW_NO_VPN=1.
+  -h, --help        Show this message and exit.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --nonordvpnrisk|--no-nordvpn-risk)
+            allow_no_vpn=1
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "start: unknown option '$1'" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
 exec 9>"$start_lock"
 if ! flock -n 9; then
     lock_holder="$(head -n1 "$start_lock" 2>/dev/null | tr -cd '0-9')"
@@ -43,7 +75,7 @@ fi
 printf '%s\n' "$$" >&9
 
 if [ "${CAT_START_CLEANUP:-1}" != "0" ]; then
-    echo "Cleaning stale Cathook panel, bot, IPC, and display processes..."
+    echo "Cleaning stale pastedhook panel, bot, IPC, and display processes..."
     CAT_PRESERVE_START_LOCK=1 CAT_START_PID="$$" "$script_dir/stop"
 fi
 
@@ -582,7 +614,7 @@ find_cathook_src() {
     fi
     for candidate in \
         "${CATHOOK_SRC:-}" \
-        "$script_dir/nullhook" \
+        "$script_dir/pastedhook" \
         "$script_dir/../ogcathook-rewrite" \
         /home/sex/ogcathook-rewrite \
         /run/media/sex/Nowy/coding/github/ogcathook-rewrite \
@@ -638,20 +670,60 @@ ensure_binaries() {
         }
     fi
 
-    echo "Building nullhook IPC server (SimpleIPC for ogcathook-rewrite)..."
+    echo "Building pastedhook IPC server (SimpleIPC)..."
     run_make -C "$ipc_server_root"
 
     local source_root=""
     if ! source_root="$(runtime_source_root)"; then
-        echo "Could not find ogcathook-rewrite libraries." >&2
-        echo "Set CATHOOK_SRC to the ogcathook-rewrite tree, build libcathook.so, then rerun ./start." >&2
+        echo "Could not find pastedhook libraries." >&2
+        echo "Set CATHOOK_SRC to the pastedhook tree, build libcathook.so, then rerun ./start." >&2
         exit 1
     fi
-    echo "Using cathook libraries from $source_root"
+    echo "Using pastedhook libraries from $source_root"
+}
+
+host_default_route_interface() {
+    ip -o -4 route get 1.1.1.1 2>/dev/null | awk '
+        !found {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "dev" && (i + 1) <= NF) {
+                    print $(i + 1)
+                    found = 1
+                    break
+                }
+            }
+        }'
+}
+
+configure_uplink_without_vpn() {
+    local uplink
+    uplink="${CATHOOK_NET_INTERFACE:-$(host_default_route_interface)}"
+    if [ -z "$uplink" ]; then
+        echo "--nonordvpnrisk: could not determine a default route interface." >&2
+        echo "Set CATHOOK_NET_INTERFACE to the uplink the bots should use." >&2
+        exit 1
+    fi
+    if ! ip link show dev "$uplink" >/dev/null 2>&1; then
+        echo "--nonordvpnrisk: interface $uplink does not exist." >&2
+        exit 1
+    fi
+
+    export CATHOOK_NET_INTERFACE="$uplink"
+    echo "************************************************************" >&2
+    echo "*** --nonordvpnrisk: starting WITHOUT NordVPN.           ***" >&2
+    echo "*** Bot traffic is NATed out $uplink using this host's" >&2
+    echo "*** real IP address. Steam and every game server the bots" >&2
+    echo "*** join will see it.                                    ***" >&2
+    echo "************************************************************" >&2
 }
 
 ensure_vpn_active() {
     local vpn_status vpn_interface route_interface
+
+    if [ "$allow_no_vpn" = "1" ]; then
+        configure_uplink_without_vpn
+        return
+    fi
 
     if ! command -v nordvpn >/dev/null 2>&1; then
         echo "NordVPN is required; refusing to start bots without it." >&2
@@ -688,15 +760,7 @@ ensure_vpn_active() {
         exit 1
     fi
 
-    route_interface="$(ip -o -4 route get 1.1.1.1 2>/dev/null | awk '
-        {
-            for (i = 1; i <= NF; i++) {
-                if ($i == "dev" && (i + 1) <= NF) {
-                    print $(i + 1)
-                    exit
-                }
-            }
-        }')"
+    route_interface="$(host_default_route_interface)"
     if [ -n "$route_interface" ] && [ "$route_interface" != "$vpn_interface" ] && [ "$route_interface" != "nordtun" ] && [ "$route_interface" != "nordlynx" ]; then
         echo "Warning: host default for 1.1.1.1 is $route_interface; bots still require NordVPN ($vpn_interface)." >&2
     fi
@@ -710,7 +774,7 @@ find_shared_library() {
     local candidate=""
 
     if command -v ldconfig >/dev/null 2>&1; then
-        candidate="$(ldconfig -p 2>/dev/null | awk -v library_name="$library_name" '$1 == library_name { print $NF; exit }')"
+        candidate="$(ldconfig -p 2>/dev/null | awk -v library_name="$library_name" '$1 == library_name && !found { print $NF; found = 1 }')"
         if [ -n "$candidate" ] && [ -f "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
@@ -757,7 +821,7 @@ install_glew_dependency_for_binary() {
         return
     fi
 
-    required_library="$(readelf -d "$binary_path" 2>/dev/null | awk -F'[][]' '/NEEDED/ && $2 ~ /^libGLEW\.so\./ { print $2; exit }')"
+    required_library="$(readelf -d "$binary_path" 2>/dev/null | awk -F'[][]' '/NEEDED/ && $2 ~ /^libGLEW\.so\./ && !found { print $2; found = 1 }')"
     if [ -z "$required_library" ] || [ -f "$install_root/bin/$required_library" ]; then
         return
     fi
@@ -1304,7 +1368,7 @@ warn_if_steam_missing() {
 
 print_ready() {
     echo
-    echo "Starting nullhook catbot panel (ogcathook-rewrite)"
+    echo "Starting pastedhook catbot panel"
     echo "Launcher: $launcher_version"
     echo "URL: http://127.0.0.1:$port"
     echo "Accounts: $accounts_file"
@@ -1373,7 +1437,7 @@ configure_steam_txtmode_preload() {
 
     local soname="libcatsteamtxtmode.so"
     local library_path
-    library_path="$(ldconfig -p 2>/dev/null | awk -v soname="$soname" '$1 == soname { print $NF; exit }')"
+    library_path="$(ldconfig -p 2>/dev/null | awk -v soname="$soname" '$1 == soname && !found { print $NF; found = 1 }')"
     if [ -z "$library_path" ]; then
         for candidate in \
             "$install_root/botpanel/cat-steamtxtmode/bin/lib64/$soname" \
@@ -1441,6 +1505,7 @@ start_panel() {
             CAT_SKIP_DBUS_RUN_SESSION="$skip_dbus_run_session" \
             CAT_STEAM_WINDOW_OPTIONS="${CAT_STEAM_WINDOW_OPTIONS:-}" \
             CAT_GAME_WINDOW_OPTIONS="${CAT_GAME_WINDOW_OPTIONS:-}" \
+            CAT_DXVK_LOG_LEVEL="${CAT_DXVK_LOG_LEVEL:-}" \
             CAT_X_SCREEN="${CAT_X_SCREEN:-}" \
             CAT_PER_BOT_X_SCREEN="${CAT_PER_BOT_X_SCREEN:-}" \
             CAT_XVFB_MAX_CLIENTS="$xvfb_max_clients" \
@@ -1461,6 +1526,7 @@ start_panel() {
             CATHOOK_ROOT="$install_root" \
             CATHOOK_ROOT_DIR="$install_root" \
             CATHOOK_NET_INTERFACE="${CATHOOK_NET_INTERFACE:-}" \
+            CAT_DEBUG_INJECTION="${CAT_DEBUG_INJECTION:-0}" \
             CAT_DISCORD_WEBHOOK="${CAT_DISCORD_WEBHOOK:-}" \
             bash ./run.sh
         return
@@ -1489,6 +1555,7 @@ start_panel() {
         CAT_SKIP_DBUS_RUN_SESSION="$skip_dbus_run_session" \
         CAT_STEAM_WINDOW_OPTIONS="${CAT_STEAM_WINDOW_OPTIONS:-}" \
         CAT_GAME_WINDOW_OPTIONS="${CAT_GAME_WINDOW_OPTIONS:-}" \
+        CAT_DXVK_LOG_LEVEL="${CAT_DXVK_LOG_LEVEL:-}" \
         CAT_X_SCREEN="${CAT_X_SCREEN:-}" \
         CAT_PER_BOT_X_SCREEN="${CAT_PER_BOT_X_SCREEN:-}" \
         CAT_XVFB_MAX_CLIENTS="$xvfb_max_clients" \
@@ -1509,6 +1576,7 @@ start_panel() {
         CATHOOK_ROOT="$install_root" \
         CATHOOK_ROOT_DIR="$install_root" \
         CATHOOK_NET_INTERFACE="${CATHOOK_NET_INTERFACE:-}" \
+        CAT_DEBUG_INJECTION="${CAT_DEBUG_INJECTION:-0}" \
         CAT_DISCORD_WEBHOOK="${CAT_DISCORD_WEBHOOK:-}" \
         bash -c 'if command -v setsid >/dev/null 2>&1; then nohup setsid bash ./run.sh >/dev/null 2>&1 & else nohup bash ./run.sh >/dev/null 2>&1 & fi'
 }

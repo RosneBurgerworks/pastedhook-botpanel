@@ -442,7 +442,7 @@ repair_steam_downgrade() {
 }
 
 repair_pup_runtime() {
-    log 'Building/installing nullhook textmode runtime...'
+    log 'Building/installing pastedhook textmode runtime...'
     CATHOOK_DEV_MODE=1 bash "$script_dir/update" --dev
 }
 

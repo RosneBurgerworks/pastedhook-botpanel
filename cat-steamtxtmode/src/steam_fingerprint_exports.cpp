@@ -13,9 +13,15 @@ bool is_enabled() {
 
 #define CAT_STEAM_NOGRAPHICS_EXPORT extern "C" __attribute__((visibility("default")))
 
+#ifndef CAT_STEAM_SYNTHETIC_HW_EXPORTS
+#define CAT_STEAM_SYNTHETIC_HW_EXPORTS 0
+#endif
+
+#if CAT_STEAM_SYNTHETIC_HW_EXPORTS
 __attribute__((visibility("default"))) const void* GetCPUInformation() {
   return steam_nographics::synthetic_cpu_information_pointer();
 }
+#endif
 
 CAT_STEAM_NOGRAPHICS_EXPORT int open(const char* path, int flags, ...)
 {
@@ -121,6 +127,7 @@ CAT_STEAM_NOGRAPHICS_EXPORT void freeifaddrs(struct ifaddrs* ifaddrs)
   steam_nographics::synthetic_freeifaddrs(ifaddrs);
 }
 
+#if CAT_STEAM_SYNTHETIC_HW_EXPORTS
 CAT_STEAM_NOGRAPHICS_EXPORT const unsigned char* glGetString(unsigned int name)
 {
   return steam_nographics::synthetic_gl_get_string(name);
@@ -181,3 +188,4 @@ CAT_STEAM_NOGRAPHICS_EXPORT const char* nm_device_get_udi(void* device)
   return steam_nographics::synthetic_nm_device_string(device, "nm_device_get_udi");
 }
 
+#endif  // CAT_STEAM_SYNTHETIC_HW_EXPORTS
