@@ -8,14 +8,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://codeberg.org/HappyKuro/pastedhook.git"
+    "url": "git+https://github.com/HappyKuro/pastedhook.git"
   },
   "author": "nullifiedcat",
   "license": "ISC",
   "bugs": {
-    "url": "https://codeberg.org/HappyKuro/pastedhook/issues"
+    "url": "https://github.com/HappyKuro/pastedhook/issues"
   },
-  "homepage": "https://codeberg.org/HappyKuro/pastedhook#readme",
+  "homepage": "https://github.com/HappyKuro/pastedhook#readme",
   "dependencies": {
     "body-parser": "^1.19.0",
     "browser-request": "^0.3.3",
