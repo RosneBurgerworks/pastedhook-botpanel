@@ -59,7 +59,7 @@ const GDB_CRASH_REPORTS = process.env.CAT_GDB_CRASH_REPORTS === '1'
     || (process.env.CAT_GDB_CRASH_REPORTS !== '0' && config.gdb_crash_reports === true);
 const steam_window_options_default = VISIBLE_WINDOWS
     ? ''
-    : '-noreactlogin -silent -nominidumps -nobreakpad -cef-disable-gpu -cef-disable-gpu-compositing --disable-gpu --disable-gpu-compositing';
+    : '-noreactlogin -silent -nominidumps -nobreakpad -cef-disable-gpu -cef-disable-gpu-compositing --disable-gpu --disable-gpu-compositing -no-browser -nofriendsui -noasync -nofasthtml -noshaders -oldtraymenu -single_core';
 const steam_window_options = process.env.CAT_STEAM_WINDOW_OPTIONS || steam_window_options_default;
 
 const steam_shim_webhelper_trim = process.env.CAT_STM_WEBHELPER_TRIM === '0' ? '0' : '1';
@@ -67,10 +67,11 @@ const steam_shim_webhelper_single = process.env.CAT_STM_WEBHELPER_SINGLE === '1'
 const steam_shim_webhelper_nosandbox = process.env.CAT_STM_WEBHELPER_NOSANDBOX === '0' ? '0' : '1';
 const game_window_options_default = VISIBLE_WINDOWS
     ? '-gl -sw -w 1280 -h 720'
-    : (TEXTMODE_GAME ? '-silent -sw -w 640 -h 480' : '-gl -silent -sw -w 640 -h 480');
+    : (TEXTMODE_GAME ? '-gl -silent -sw -w 640 -h 480' : '-gl -silent -sw -w 640 -h 480');
 const GAME_WINDOW_OPTIONS = process.env.CAT_GAME_WINDOW_OPTIONS || game_window_options_default;
+const GAME_SOUND = process.env.CAT_GAME_SOUND === '1' || (process.env.CAT_GAME_SOUND !== '0' && config.game_sound === true);
 const GAME_MODE_OPTIONS = TEXTMODE_GAME
-    ? '-noshaderapi -nomouse -nosound -particles 0 +cl_mainmenu_safemode 1'
+    ? `-noshaderapi -nomouse ${GAME_SOUND ? '' : '-nosound '}-particles 0 +cl_mainmenu_safemode 1`
     : '';
 const textmode_allocator_assignments = TEXTMODE_GAME
     ? 'MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_EAGER_COMMIT_DELAY=0 MIMALLOC_PURGE_DELAY=0 MIMALLOC_RESET_DELAY=0 MIMALLOC_ALLOW_LARGE_OS_PAGES=0'
@@ -179,7 +180,7 @@ iptables -C FORWARD -i ${uplink} -o "$VETH" -m conntrack --ctstate RELATED,ESTAB
 `;
     child_process.execSync(script, { stdio: ['ignore', 'pipe', 'pipe'] });
 }
-const LAUNCH_OPTIONS_STEAM = `env -u LD_PRELOAD firejail %DNS% %NETWORK% --noprofile --private="%HOME%" --private-tmp --whitelist=/tmp/.X11-unix ${FIREJAIL_PRIVATE_DEV_FLAG} --read-write=/opt/cathook --read-write=/opt/catbot-shared-steam --read-write=/opt/steamapps --name=%JAILNAME% --env=PULSE_SERVER="unix:/tmp/pulse.sock" --env=DISPLAY=%DISPLAY% --env=XAUTHORITY=%XAUTHORITY% --env=TMPDIR=/tmp --env=TMP=/tmp --env=TEMP=/tmp --env=XDG_RUNTIME_DIR=/tmp/xdg-runtime --env=NO_AT_BRIDGE=1 --env=GTK_USE_PORTAL=0 --env=GIO_USE_VFS=local --env=CAT_SKIP_DBUS_RUN_SESSION=${SKIP_DBUS_RUN_SESSION ? '1' : '0'} ${HEADLESS_STEAM_GRAPHICS_FIREJAIL_ENV} --env=LD_LIBRARY_PATH=%STEAM_LD_LIBRARY_PATH% --env=LD_PRELOAD= --env=CAT_STEAM_TXTMODE_PRELOAD=%LD_PRELOAD% --env=CAT_STEAM_TXTMODE=${STEAM_TXTMODE_ENABLED ? '1' : '0'} --env=CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE=${STEAM_TXTMODE_ENABLED ? '1' : '0'} --env=CAT_STEAM_TXTMODE_HARDWARE_SEED=%HARDWARE_SEED% --env=CAT_STEAM_TXTMODE_HIDE_WINDOWS=${STEAM_TXTMODE_HIDE_WINDOWS} --env=CAT_STEAM_TXTMODE_DROP_DRAWS=${STEAM_TXTMODE_DROP_DRAWS} --env=CAT_STEAM_TXTMODE_FRAME_INTERVAL_US=${STEAM_TXTMODE_FRAME_INTERVAL_US} --env=CAT_STM_WEBHELPER_TRIM=%CAT_STM_WEBHELPER_TRIM% --env=CAT_STM_WEBHELPER_SINGLE=%CAT_STM_WEBHELPER_SINGLE% --env=CAT_STM_WEBHELPER_NOSANDBOX=%CAT_STM_WEBHELPER_NOSANDBOX% sh -lc 'mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; if [ "$CAT_SKIP_DBUS_RUN_SESSION" = 1 ]; then exec env -u LD_PRELOAD DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/cat-disabled-dbus" "$@"; elif command -v dbus-run-session >/dev/null 2>&1; then exec dbus-run-session -- env -u LD_PRELOAD "$@"; else exec env -u LD_PRELOAD "$@"; fi' steam-session %STEAM% %STEAM_VGUI_ARG% ${steam_window_options} -login %LOGIN% %PASSWORD%`
+const LAUNCH_OPTIONS_STEAM = `env -u LD_PRELOAD firejail %DNS% %NETWORK% --noprofile --private="%HOME%" --private-tmp --whitelist=/tmp/.X11-unix ${FIREJAIL_PRIVATE_DEV_FLAG} --read-write=/opt/cathook --read-write=/opt/catbot-shared-steam --read-write=/opt/steamapps --name=%JAILNAME% --env=PULSE_SERVER="unix:/tmp/pulse.sock" --env=DISPLAY=%DISPLAY% --env=XAUTHORITY=%XAUTHORITY% --env=TMPDIR=/tmp --env=TMP=/tmp --env=TEMP=/tmp --env=XDG_RUNTIME_DIR=/tmp/xdg-runtime --env=NO_AT_BRIDGE=1 --env=GTK_USE_PORTAL=0 --env=GIO_USE_VFS=local --env=CAT_SKIP_DBUS_RUN_SESSION=${SKIP_DBUS_RUN_SESSION ? '1' : '0'} ${HEADLESS_STEAM_GRAPHICS_FIREJAIL_ENV} --env=LD_LIBRARY_PATH=%STEAM_LD_LIBRARY_PATH% --env=LD_PRELOAD= --env=CAT_STEAM_TXTMODE_PRELOAD=%LD_PRELOAD% --env=CAT_STEAM_TXTMODE=${STEAM_TXTMODE_ENABLED ? '1' : '0'} --env=CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE=${STEAM_TXTMODE_ENABLED ? '1' : '0'} --env=CAT_STEAM_TXTMODE_HARDWARE_SEED=%HARDWARE_SEED% --env=CAT_STEAM_TXTMODE_HIDE_WINDOWS=${STEAM_TXTMODE_HIDE_WINDOWS} --env=CAT_STEAM_TXTMODE_DROP_DRAWS=${STEAM_TXTMODE_DROP_DRAWS} --env=CAT_STEAM_TXTMODE_FRAME_INTERVAL_US=${STEAM_TXTMODE_FRAME_INTERVAL_US} --env=CAT_STM_WEBHELPER_TRIM=%CAT_STM_WEBHELPER_TRIM% --env=CAT_STM_WEBHELPER_SINGLE=%CAT_STM_WEBHELPER_SINGLE% --env=CAT_STM_WEBHELPER_NOSANDBOX=%CAT_STM_WEBHELPER_NOSANDBOX% sh -lc 'mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"; rt="/run/user/$(id -u)"; if [ -S "$rt/pulse/native" ]; then ln -sfn "$rt/pulse/native" /tmp/pulse.sock; fi; if [ -S "$rt/pipewire-0" ]; then ln -sfn "$rt/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0"; fi; if [ "$CAT_SKIP_DBUS_RUN_SESSION" = 1 ]; then exec env -u LD_PRELOAD DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/cat-disabled-dbus" "$@"; elif command -v dbus-run-session >/dev/null 2>&1; then exec dbus-run-session -- env -u LD_PRELOAD "$@"; else exec env -u LD_PRELOAD "$@"; fi' steam-session %STEAM% %STEAM_VGUI_ARG% ${steam_window_options} -login %LOGIN% %PASSWORD%`
 const LAUNCH_OPTIONS_STEAM_RESET = 'env -u LD_PRELOAD firejail --net=none --noprofile --private="%HOME%" --read-write=/dev/shm --read-write=/opt/cathook --read-write=/opt/catbot-shared-steam --read-write=/opt/steamapps --env=LD_LIBRARY_PATH=%STEAM_LD_LIBRARY_PATH% %STEAM% --reset'
 const LAUNCH_OPTIONS_STEAM_WITH_HARDWARE = LAUNCH_OPTIONS_STEAM;
 const GAME_CORE_DUMP_PREFIX = process.env.CAT_GAME_CORE_DUMPS === '1' ? 'ulimit -c unlimited; ' : '';

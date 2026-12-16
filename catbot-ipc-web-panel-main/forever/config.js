@@ -29,6 +29,7 @@ const default_config = {
     per_bot_x_display: true,
     game_low_priority: true,
     game_fps_max: 30,
+    game_sound: false,
     per_bot_x_display_base: 100,
     auto_restart_steam_if_not_logged_within: default_nonnegative_integer(process.env.CAT_STEAM_TIMEOUT_SECONDS, 60)
 };
