@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+const socketDir = process.env.CATPANEL_FAKE_X_SOCKET_DIR;
+const lockDir = process.env.CATPANEL_FAKE_X_LOCK_DIR;
+if (!socketDir || !lockDir) {
+    console.error('fake Xvfb: CATPANEL_FAKE_X_SOCKET_DIR and CATPANEL_FAKE_X_LOCK_DIR must be set; refusing to touch the real /tmp');
+    process.exit(2);
+}
+const [display, ...rest] = process.argv.slice(2);
+const match = /^:(\d+)$/.exec(display || '');
+const screenAt = rest.indexOf('-screen');
+if (!match || screenAt === -1 || !/^\d+x\d+x\d+$/.test(rest[screenAt + 2] || '') || !rest.includes('-nolisten')) {
+    console.error(`fake Xvfb: unexpected arguments ${process.argv.slice(2).join(' ')}`);
+    process.exit(2);
+}
+const number = match[1];
+const lock = path.join(lockDir, `.X${number}-lock`);
+const socketPath = path.join(socketDir, `X${number}`);
+
+function holder() {
+    try {
+        const pid = Number.parseInt(fs.readFileSync(lock, 'utf8').trim(), 10);
+        process.kill(pid, 0);
+        return pid;
+    } catch {
+        return null;
+    }
+}
+
+if (holder()) {
+    console.error(`(EE) Fatal server error:\n(EE) Server is already active for display ${number}`);
+    process.exit(1);
+}
+fs.mkdirSync(socketDir, { recursive: true });
+fs.writeFileSync(lock, `${String(process.pid).padStart(10)}\n`);
+fs.rmSync(socketPath, { force: true });
+const server = net.createServer((socket) => socket.end());
+server.listen(socketPath, () => console.error(`fake Xvfb :${number} screen ${rest[screenAt + 2]} pid ${process.pid}`));
+
+function shutdown() {
+    server.close();
+    fs.rmSync(socketPath, { force: true });
+    if (holder() === process.pid)
+        fs.rmSync(lock, { force: true });
+    process.exit(0);
+}
+
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'])
+    process.on(signal, shutdown);

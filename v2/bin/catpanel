@@ -1,0 +1,362 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { DEFAULT_CONFIG_PATH, ConfigError, loadConfig, readConfigFile, mergeConfig, validateConfig, describeConfigMarkdown, describeLegacy, defaultsObject } from '../lib/config.js';
+import { runDaemon, runtimeFiles, readPidFile } from '../lib/daemon.js';
+import { createDryRunEnvironment, runDryRun } from '../lib/dryrun.js';
+import { pidAlive } from '../lib/display.js';
+import { formatRecord } from '../lib/log.js';
+import { VERSION } from '../lib/version.js';
+
+const SELF = fileURLToPath(import.meta.url);
+const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
+const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
+
+const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-3)
+
+usage: catpanel <command> [options]
+
+commands:
+  start                 start the daemon in the background (--foreground to stay attached)
+  stop                  stop the daemon and every bot it supervises
+  status                show the daemon and bot states (exit 3 when not running)
+  restart <bot>         start or restart a bot (b<N> or N)
+  terminate <bot>       stop a bot
+  logs <bot>            print the last structured log records of a bot (-n N, default 40)
+  dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
+  config check          validate the configuration file
+  config show           print the resolved configuration as JSON
+  config docs           print every key and the CAT_* mapping as markdown (CONFIG.md)
+  config legacy         print how every CAT_* variable maps to configuration keys
+  config example        print config.example.json
+
+options:
+  --config FILE         configuration file (default ${DEFAULT_CONFIG_PATH})
+  --state-dir DIR       override paths.state_dir
+  --dry-run             use fake steam, firejail, Xvfb and tf_linux64 from test/fake (state in ${DRY_RUN_STATE})
+  --json                machine-readable output
+  --foreground          with start: run the daemon in this process
+`;
+
+function parseArgs(argv) {
+    const options = { positional: [] };
+    const valued = new Set(['--config', '--state-dir', '--hold', '--bot', '-n']);
+    for (let index = 0; index < argv.length; ++index) {
+        const arg = argv[index];
+        if (valued.has(arg)) {
+            if (index + 1 >= argv.length)
+                throw new UsageError(`${arg} needs a value`);
+            options[arg.replace(/^-+/, '')] = argv[++index];
+        } else if (arg.startsWith('--') && arg.includes('=')) {
+            const [name, value] = arg.split(/=(.*)/s);
+            if (!valued.has(name))
+                throw new UsageError(`unknown option ${name}`);
+            options[name.replace(/^-+/, '')] = value;
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--help', '-h'].includes(arg)) {
+            options[arg.replace(/^-+/, '')] = true;
+        } else if (arg.startsWith('-')) {
+            throw new UsageError(`unknown option ${arg}`);
+        } else {
+            options.positional.push(arg);
+        }
+    }
+    return options;
+}
+
+class UsageError extends Error {}
+
+function resolve(options) {
+    const stateOverride = options['state-dir'] ? { paths: { state_dir: path.resolve(options['state-dir']) } } : {};
+    if (options['dry-run']) {
+        const baseDir = options['state-dir'] ? path.resolve(options['state-dir']) : DRY_RUN_STATE;
+        const environment = createDryRunEnvironment(baseDir, { botIds: [Number.parseInt(options.bot || '1', 10)] });
+        const fromFile = options.config ? readConfigFile(options.config, { required: true }) : {};
+        const config = validateConfig(mergeConfig(fromFile, environment.config), { source: options.config || 'dry-run defaults' });
+        return { config, mode: 'dry', extraEnv: environment.env, configFile: options.config || null };
+    }
+    const file = options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH;
+    const config = loadConfig({ file, required: Boolean(options.config), overrides: stateOverride });
+    return { config, mode: 'real', extraEnv: {}, configFile: fs.existsSync(file) ? file : null };
+}
+
+function daemonInfo(config) {
+    const files = runtimeFiles(config);
+    const pid = readPidFile(files.pid);
+    if (!pid || !pidAlive(pid))
+        return { files, pid: null, info: null, token: null };
+    let info = null;
+    let token = null;
+    try {
+        info = JSON.parse(fs.readFileSync(files.info, 'utf8'));
+    } catch {
+    }
+    try {
+        token = fs.readFileSync(files.token, 'utf8').trim();
+    } catch {
+    }
+    return { files, pid, info, token };
+}
+
+async function api(daemon, method, route) {
+    if (!daemon.info)
+        throw new Error(`daemon pid ${daemon.pid} has not published ${daemon.files.info} yet`);
+    const response = await fetch(new URL(route, daemon.info.url), {
+        method,
+        headers: daemon.token ? { authorization: `Bearer ${daemon.token}` } : {},
+        signal: AbortSignal.timeout(5000)
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok)
+        throw new Error(`${method} ${route}: HTTP ${response.status} ${body.error || ''}`.trim());
+    return body;
+}
+
+function age(seconds) {
+    if (seconds === null || seconds === undefined)
+        return '-';
+    if (seconds < 120)
+        return `${seconds}s`;
+    if (seconds < 7200)
+        return `${Math.round(seconds / 60)}m`;
+    return `${Math.round(seconds / 3600)}h`;
+}
+
+function printTable(rows) {
+    const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => String(row[column]).length)));
+    for (const row of rows)
+        console.log(row.map((cell, column) => String(cell).padEnd(widths[column])).join('  ').trimEnd());
+}
+
+async function commandStatus(options) {
+    const { config, mode } = resolve(options);
+    const daemon = daemonInfo(config);
+    if (!daemon.pid) {
+        if (options.json)
+            console.log(JSON.stringify({ running: false, runtime_dir: daemon.files.dir }, null, 2));
+        else
+            console.log(`catpanel is not running (${mode === 'dry' ? 'dry-run ' : ''}runtime dir ${daemon.files.dir})`);
+        return EXIT.notRunning;
+    }
+    const health = await api(daemon, 'GET', '/api/health');
+    const state = await api(daemon, 'GET', '/api/state');
+    if (options.json) {
+        console.log(JSON.stringify({ running: true, health, ...state }, null, 2));
+        return EXIT.ok;
+    }
+    console.log(`catpanel ${health.version} running  pid ${health.pid}  ${daemon.info.url}  mode ${health.mode}  up ${age(health.uptime_seconds)}`);
+    if (!state.bots.length) {
+        console.log('bots: none started');
+        return EXIT.ok;
+    }
+    const rows = [['bot', 'state', 'for', 'attempt', 'display', 'steam/game pid', 'reason']];
+    for (const bot of state.bots)
+        rows.push([bot.bot, bot.state, age(bot.for_seconds), bot.attempt, bot.display || '-', `${bot.pids.steam || '-'}/${bot.pids.game || '-'}`, bot.reason || '']);
+    printTable(rows);
+    return EXIT.ok;
+}
+
+async function commandStart(options) {
+    const resolved = resolve(options);
+    const daemon = daemonInfo(resolved.config);
+    if (daemon.pid) {
+        console.log(`catpanel is already running (pid ${daemon.pid}${daemon.info ? `, ${daemon.info.url}` : ''})`);
+        return EXIT.ok;
+    }
+    if (options.foreground) {
+        const echo = (record) => console.log(formatRecord(record));
+        const { done, info } = await runDaemon({ ...resolved, echo });
+        console.log(`catpanel listening on ${info.url} (pid ${info.pid}, mode ${info.mode})`);
+        await done;
+        setTimeout(() => process.exit(EXIT.ok), 500).unref();
+        return EXIT.ok;
+    }
+    fs.mkdirSync(resolved.config.paths.logs_dir, { recursive: true, mode: 0o700 });
+    const outFile = path.join(resolved.config.paths.logs_dir, 'daemon.out');
+    const out = fs.openSync(outFile, 'a', 0o600);
+    const args = [SELF, 'start', '--foreground'];
+    for (const name of ['config', 'state-dir', 'bot'])
+        if (options[name])
+            args.push(`--${name}`, options[name]);
+    if (options['dry-run'])
+        args.push('--dry-run');
+    const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', out, out], env: { PATH: process.env.PATH, HOME: os.homedir(), LANG: process.env.LANG || 'C.UTF-8' } });
+    fs.closeSync(out);
+    child.unref();
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+        const current = daemonInfo(resolved.config);
+        if (current.info && current.info.pid === child.pid) {
+            try {
+                await api(current, 'GET', '/api/health');
+                console.log(`catpanel started: pid ${child.pid}, ${current.info.url}, mode ${current.info.mode}, logs ${resolved.config.paths.logs_dir}`);
+                return EXIT.ok;
+            } catch {
+            }
+        }
+        if (!pidAlive(child.pid))
+            break;
+        await sleep(100);
+    }
+    console.error(`catpanel did not come up; see ${outFile}`);
+    return EXIT.error;
+}
+
+async function commandStop(options) {
+    const { config } = resolve(options);
+    const daemon = daemonInfo(config);
+    if (!daemon.pid) {
+        console.log('catpanel is not running');
+        return EXIT.ok;
+    }
+    try {
+        await api(daemon, 'POST', '/api/shutdown');
+    } catch (error) {
+        console.error(`shutdown request failed (${error.message}); sending SIGTERM to ${daemon.pid}`);
+        process.kill(daemon.pid, 'SIGTERM');
+    }
+    const deadline = Date.now() + config.bots.kill_grace_seconds * 1000 + 20000;
+    while (pidAlive(daemon.pid) && Date.now() < deadline)
+        await sleep(100);
+    if (pidAlive(daemon.pid)) {
+        console.error(`catpanel pid ${daemon.pid} is still running after the shutdown deadline`);
+        return EXIT.error;
+    }
+    console.log(`catpanel stopped (pid ${daemon.pid})`);
+    return EXIT.ok;
+}
+
+async function commandBot(options, action) {
+    const name = options.positional[1];
+    if (!name)
+        throw new UsageError(`${action} needs a bot (b<N> or N)`);
+    const { config } = resolve(options);
+    const daemon = daemonInfo(config);
+    if (!daemon.pid) {
+        console.error('catpanel is not running');
+        return EXIT.notRunning;
+    }
+    const status = await api(daemon, 'POST', `/api/bot/${encodeURIComponent(name)}/${action}`);
+    console.log(options.json ? JSON.stringify(status, null, 2) : `${status.bot}: ${action} requested (state ${status.state})`);
+    return EXIT.ok;
+}
+
+function commandLogs(options) {
+    const name = options.positional[1];
+    if (!name || !/^(b)?[0-9]{1,3}$/.test(name))
+        throw new UsageError('logs needs a bot (b<N> or N)');
+    const bot = name.startsWith('b') ? name : `b${name}`;
+    const { config } = resolve(options);
+    const file = path.join(config.paths.logs_dir, `${bot}.log`);
+    if (!fs.existsSync(file)) {
+        console.error(`no log for ${bot} at ${file}`);
+        return EXIT.error;
+    }
+    const count = Number.parseInt(options.n || '40', 10);
+    const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-count);
+    for (const line of lines) {
+        try {
+            console.log(options.json ? line : formatRecord(JSON.parse(line)));
+        } catch {
+            console.log(line);
+        }
+    }
+    return EXIT.ok;
+}
+
+async function commandDryRun(options) {
+    const keep = Boolean(options.keep || options['state-dir']);
+    const baseDir = options['state-dir'] ? path.resolve(options['state-dir']) : fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-dry-run-'));
+    const echo = options.json ? null : (record) => {
+        if (record.level !== 'debug')
+            console.log(formatRecord(record));
+    };
+    const result = await runDryRun({ baseDir, botId: Number.parseInt(options.bot || '1', 10), holdSeconds: Number.parseFloat(options.hold || '3'), echo });
+    if (options.json) {
+        console.log(JSON.stringify(result, null, 2));
+    } else {
+        console.log('');
+        console.log(`dry run ${result.ok ? 'PASSED' : 'FAILED'} for ${result.bot} in ${(result.duration_ms / 1000).toFixed(1)}s`);
+        console.log(`states: ${result.states.join(' -> ')}`);
+        for (const [check, passed] of Object.entries(result.checks))
+            console.log(`  ${passed ? 'ok  ' : 'FAIL'} ${check}`);
+        if (result.error)
+            console.log(`error: ${result.error}`);
+        console.log(keep ? `state kept in ${baseDir}` : 'state removed (use --keep or --state-dir to keep it)');
+    }
+    if (!keep)
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    return result.ok ? EXIT.ok : EXIT.error;
+}
+
+function exampleConfig() {
+    const example = defaultsObject();
+    example.web.port = 7656;
+    return JSON.stringify(example, null, 2) + '\n';
+}
+
+function commandConfig(options) {
+    const sub = options.positional[1];
+    switch (sub) {
+    case 'check': {
+        const { config, configFile } = resolve(options);
+        console.log(`configuration OK (${configFile || 'built-in defaults; no file at ' + (options.config || DEFAULT_CONFIG_PATH)})`);
+        console.log(`state ${config.paths.state_dir}, web ${config.web.bind}:${config.web.port}, display ${config.display.mode}, network.isolate ${config.network.isolate}`);
+        return EXIT.ok;
+    }
+    case 'show':
+        console.log(JSON.stringify(resolve(options).config, null, 2));
+        return EXIT.ok;
+    case 'docs':
+        process.stdout.write(describeConfigMarkdown());
+        return EXIT.ok;
+    case 'legacy':
+        console.log(describeLegacy());
+        return EXIT.ok;
+    case 'example':
+        process.stdout.write(exampleConfig());
+        return EXIT.ok;
+    default:
+        throw new UsageError('config needs check, show, docs, legacy or example');
+    }
+}
+
+async function main(argv) {
+    const options = parseArgs(argv);
+    const command = options.positional[0];
+    if (!command || options.help || options.h || command === 'help') {
+        process.stdout.write(HELP);
+        return command || options.help || options.h ? EXIT.ok : EXIT.usage;
+    }
+    switch (command) {
+    case 'start': return commandStart(options);
+    case 'stop': return commandStop(options);
+    case 'status': return commandStatus(options);
+    case 'restart': return commandBot(options, 'restart');
+    case 'terminate': return commandBot(options, 'terminate');
+    case 'logs': return commandLogs(options);
+    case 'dry-run': return commandDryRun(options);
+    case 'config': return commandConfig(options);
+    case 'version': console.log(VERSION); return EXIT.ok;
+    default: throw new UsageError(`unknown command ${command}`);
+    }
+}
+
+main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+}, (error) => {
+    if (error instanceof UsageError) {
+        console.error(`catpanel: ${error.message}\n`);
+        process.stderr.write(HELP);
+        process.exitCode = EXIT.usage;
+    } else if (error instanceof ConfigError) {
+        console.error(`catpanel: ${error.message}`);
+        process.exitCode = EXIT.error;
+    } else {
+        console.error(`catpanel: ${error.message}`);
+        process.exitCode = EXIT.error;
+    }
+});

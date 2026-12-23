@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const loginAt = args.indexOf('-login');
+const login = loginAt === -1 ? '' : (args[loginAt + 1] || '');
+const hasPassword = loginAt !== -1 && Boolean(args[loginAt + 2]);
+const logsDir = path.join(process.env.HOME || '.', '.steam', 'steam', 'logs');
+const stepMs = Number.parseInt(process.env.CATPANEL_FAKE_STEAM_STEP_MS || '150', 10);
+const pad = (value) => String(value).padStart(2, '0');
+
+function stamp() {
+    const now = new Date();
+    return `[${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}]`;
+}
+
+function say(line, file) {
+    process.stdout.write(`${line}\n`);
+    if (file) {
+        try {
+            fs.mkdirSync(logsDir, { recursive: true });
+            fs.appendFileSync(path.join(logsDir, file), `${line}\n`);
+        } catch {
+        }
+    }
+}
+
+const shown = args.map((arg, position) => (loginAt !== -1 && position === loginAt + 2 ? '<password>' : arg));
+const credentialEnv = ['CATPANEL_STEAM_LOGIN', 'CATPANEL_STEAM_PASSWORD'].some((name) => name in process.env);
+const hardwareEnv = ['CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE', 'CAT_STEAM_TXTMODE_HARDWARE_SEED'].some((name) => name in process.env);
+say(`${stamp()} Startup - updater built Dec 23 2026 00:00:00 (fake steam for catpanel dry runs)`, 'bootstrap_log.txt');
+say(`Steam logging initialized: directory: ${logsDir}`);
+say(`${stamp()} fake steam: argv ${shown.join(' ')}`);
+say(`${stamp()} fake steam: credential env ${credentialEnv ? 'STILL SET' : 'cleared'}, hardware env ${hardwareEnv ? 'PRESENT' : 'absent'}, password ${hasPassword ? 'received' : 'missing'}`);
+
+const accountId = (Number.parseInt(crypto.createHash('sha256').update(login).digest('hex').slice(0, 8), 16) % 900000000) + 100000000;
+const timeline = [];
+if (!login || !hasPassword) {
+    timeline.push(() => say(`${stamp()} fake steam: no -login <user> <password>; waiting at the login UI`));
+} else if (login.startsWith('e5_')) {
+    timeline.push(() => say(`${stamp()} [Logging On,0,0] [U:1:0] LogonFailure Invalid Password`, 'connection_log.txt'));
+} else if (login.startsWith('e43_')) {
+    timeline.push(() => say(`${stamp()} [Logging On,0,0] [U:1:${accountId}] RecvMsgClientLogOnResponse() : [U:1:${accountId}] 'AccountDisabled'`, 'connection_log.txt'));
+} else {
+    timeline.push(() => say(`${stamp()} [Connecting,0,0] [U:1:0] ConnectionCompleted() OK`, 'connection_log.txt'));
+    timeline.push(() => say(`${stamp()} [Logging On,0,0] [U:1:${accountId}] RecvMsgClientLogOnResponse() : [U:1:${accountId}] 'OK'`, 'connection_log.txt'));
+    timeline.push(() => say(`${stamp()} [Logged On,0,0] [U:1:${accountId}] RecvMsgClientLogOnResponse() : processing complete`, 'connection_log.txt'));
+    timeline.push(() => say(`${stamp()} System startup time: 1.92 seconds`, 'console_log.txt'));
+}
+timeline.forEach((entry, position) => setTimeout(entry, stepMs * (position + 1)));
+
+const crashMs = Number.parseInt(process.env.CATPANEL_FAKE_STEAM_CRASH_AFTER_MS || '0', 10);
+if (crashMs > 0) {
+    setTimeout(() => {
+        say(`${stamp()} fake steam: simulated crash`);
+        process.exit(134);
+    }, crashMs);
+}
+setInterval(() => {}, 60000);
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(signal, () => {
+        say(`${stamp()} Shutdown requested (${signal})`, 'console_log.txt');
+        process.exit(0);
+    });
+}

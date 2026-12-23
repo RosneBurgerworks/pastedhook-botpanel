@@ -1,0 +1,142 @@
+{
+  "paths": {
+    "state_dir": "~/.local/state/catpanel",
+    "runtime_dir": null,
+    "logs_dir": null,
+    "instances_dir": null,
+    "user_home": null,
+    "cathook_root": "/opt/cathook",
+    "accounts_file": "~/.config/catpanel/accounts.txt"
+  },
+  "web": {
+    "bind": "127.0.0.1",
+    "port": 7656
+  },
+  "bots": {
+    "autostart": [],
+    "kill_grace_seconds": 8,
+    "real_launch": false
+  },
+  "scheduler": {
+    "start_delay_seconds": 30,
+    "steam_boot_concurrency": 5,
+    "steam_boot_delay_seconds": 3
+  },
+  "restart": {
+    "max_failures": 8,
+    "window_seconds": 600,
+    "stable_seconds": 60,
+    "delays_seconds": [
+      10,
+      30,
+      90
+    ]
+  },
+  "display": {
+    "mode": "per_bot",
+    "visible": false,
+    "shared_display": ":699",
+    "screen": null,
+    "max_clients": 512,
+    "per_bot": {
+      "base": 100
+    },
+    "chunked": {
+      "base": 699,
+      "bots_per_display": 1,
+      "max_displays": 12
+    },
+    "pid_dir": null,
+    "xvfb": "Xvfb",
+    "socket_dir": "/tmp/.X11-unix",
+    "lock_dir": "/tmp",
+    "start_timeout_seconds": 3
+  },
+  "network": {
+    "isolate": true,
+    "uplink": null,
+    "dns": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "require_vpn": true
+  },
+  "root_helper": {
+    "path": "/usr/local/libexec/catpanel-root",
+    "sudo": "sudo"
+  },
+  "jail": {
+    "firejail": "firejail",
+    "private_dev": false,
+    "read_write": [
+      "/opt/cathook",
+      "/opt/catbot-shared-steam",
+      "/opt/steamapps"
+    ]
+  },
+  "steam": {
+    "launcher": "~/.steam/steam/steam.sh",
+    "shared_root": "/opt/catbot-shared-steam",
+    "seed_mode": "links",
+    "overlay_dir": "/opt/cathook/steam-overlays",
+    "steamapps_source": null,
+    "vgui": true,
+    "vgui_target_version": "1689034492",
+    "window_options": null,
+    "headless_graphics": true,
+    "skip_dbus_run_session": true,
+    "ld_library_path": "",
+    "extra_preload": [],
+    "txtmode": {
+      "enabled": false,
+      "hide_windows": true,
+      "drop_draws": true,
+      "frame_interval_us": 8000,
+      "library": null,
+      "library64": null
+    },
+    "webhelper": {
+      "trim": true,
+      "single": false,
+      "nosandbox": true,
+      "cleanup": false,
+      "cleanup_seconds": 10
+    },
+    "client_initialized_game_delay_seconds": 8,
+    "logged_in_game_delay_seconds": 10,
+    "login_ui_timeout_seconds": 0,
+    "assume_ready_seconds": 0,
+    "startup_hard_timeout_seconds": 900
+  },
+  "game": {
+    "tf2_path": "/opt/steamapps/common/Team Fortress 2",
+    "tf2_overlay": true,
+    "textmode": true,
+    "launch_mode": "direct",
+    "binary": "./tf_linux64",
+    "window_options": null,
+    "fps_max": 30,
+    "low_priority": true,
+    "sound": false,
+    "core_dumps": false,
+    "gdb_crash_reports": false,
+    "port_base": 30000,
+    "port_stride": 10,
+    "start_timeout_seconds": 20,
+    "dxvk_log_level": "none",
+    "lavapipe_icd": "/usr/share/vulkan/icd.d/lvp_icd.json",
+    "attach_delay_seconds": 0,
+    "library": null
+  },
+  "ipc": {
+    "timeout_seconds": 300,
+    "stale_seconds": 45,
+    "identity_timeout_seconds": 60,
+    "missing_hard_limit_seconds": 180
+  },
+  "log": {
+    "debug": false,
+    "max_bytes": 10485760,
+    "keep": 5
+  }
+}

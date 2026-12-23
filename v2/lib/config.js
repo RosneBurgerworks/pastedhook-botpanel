@@ -1,0 +1,464 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { expandHome } from './paths.js';
+
+export { expandHome };
+
+export const DEFAULT_CONFIG_PATH = path.join(os.homedir(), '.config', 'catpanel', 'config.json');
+
+export const STEAM_WINDOW_OPTIONS_HEADLESS = '-noreactlogin -silent -nominidumps -nobreakpad -cef-disable-gpu -cef-disable-gpu-compositing --disable-gpu --disable-gpu-compositing -no-browser -nofriendsui -noasync -nofasthtml -noshaders -oldtraymenu -single_core';
+export const GAME_WINDOW_OPTIONS_HEADLESS = '-gl -silent -sw -w 640 -h 480';
+export const GAME_WINDOW_OPTIONS_VISIBLE = '-gl -sw -w 1280 -h 720';
+
+function opt(key, type, def, doc, extra = {}) {
+    return { key, type, default: def, doc, ...extra };
+}
+
+export const SCHEMA = [
+    opt('paths.state_dir', 'path', '~/.local/state/catpanel', 'Root of everything the daemon writes (run/, logs/, instances/ unless set separately).'),
+    opt('paths.runtime_dir', 'path', null, 'Pid file, API token, daemon.json and Xvfb pid files. Default <state_dir>/run. The old panel used /opt/cathook/run as root.', { nullable: true, derive: (c) => path.join(c.paths.state_dir, 'run') }),
+    opt('paths.logs_dir', 'path', null, 'Structured per-bot logs (<bot>.log, JSON lines) and raw output (<bot>.steam.log, <bot>.game.log, appended, never truncated). Default <state_dir>/logs.', { nullable: true, derive: (c) => path.join(c.paths.state_dir, 'logs') }),
+    opt('paths.instances_dir', 'path', null, 'Parent of the bot homes b<N>. Default <state_dir>/instances, separate from the old user_instances/ so both panels can coexist.', { nullable: true, derive: (c) => path.join(c.paths.state_dir, 'instances') }),
+    opt('paths.user_home', 'path', null, 'Home directory as seen inside the jail: firejail --private mounts the bot home there, so in-jail paths (Steam launcher, TF2 overlay, staged preload) are built from it. Default: the daemon user\'s home.', { nullable: true, derive: () => os.homedir() }),
+    opt('paths.cathook_root', 'path', '/opt/cathook', 'cathook install root (bin/, data/, configs/, navmeshes/). Passed to TF2 as CATHOOK_ROOT and CATHOOK_ROOT_DIR.'),
+    opt('paths.accounts_file', 'path', '~/.config/catpanel/accounts.txt', 'Steam accounts, one login:password per line, # starts a comment; bot N uses the N-th account. Read at launch, never logged, never put on a command line.'),
+
+    opt('web.bind', 'string', '127.0.0.1', 'Address the HTTP API listens on. The old panel listened on 0.0.0.0.'),
+    opt('web.port', 'integer', 7655, 'HTTP API port; 0 picks a free port (written to <runtime_dir>/daemon.json). 7655 is the old panel\'s port, so use another one while both run.', { min: 0, max: 65535 }),
+
+    opt('bots.autostart', 'integer[]', [], 'Bot ids the daemon starts on launch.', { min: 1, max: 200 }),
+    opt('bots.kill_grace_seconds', 'integer', 8, 'Seconds between SIGTERM and SIGKILL when stopping a bot\'s processes.', { min: 0, max: 600 }),
+    opt('bots.real_launch', 'boolean', false, 'Allow launching real Steam and TF2. Off until the first supervised one-bot run (phase 4); dry-run launches are always allowed.'),
+
+    opt('scheduler.start_delay_seconds', 'integer', 30, 'Delay between bot starts in a start wave (used by the scheduler, phase 4).', { min: 0, max: 3600 }),
+    opt('scheduler.steam_boot_concurrency', 'integer', 5, 'How many Steam clients may be booting at once (phase 4).', { min: 1, max: 200 }),
+    opt('scheduler.steam_boot_delay_seconds', 'integer', 3, 'Delay between Steam boots (phase 4).', { min: 0, max: 3600 }),
+
+    opt('restart.max_failures', 'integer', 8, 'Failures allowed inside restart.window_seconds before the bot is paused and needs a manual restart.', { min: 1, max: 1000 }),
+    opt('restart.window_seconds', 'integer', 600, 'Sliding window for restart.max_failures.', { min: 1, max: 86400 }),
+    opt('restart.stable_seconds', 'integer', 60, 'A bot running this long has its failure count reset.', { min: 1, max: 86400 }),
+    opt('restart.delays_seconds', 'integer[]', [10, 30, 90], 'Backoff before the n-th consecutive restart; the last value repeats.', { min: 0, max: 86400, nonEmpty: true }),
+
+    opt('display.mode', 'enum', 'per_bot', 'per_bot: one Xvfb per bot on :<per_bot.base + id>; chunked: bots share Xvfb servers from :<chunked.base>; shared: every bot uses display.shared_display, which v2 does not start.', { values: ['per_bot', 'chunked', 'shared'] }),
+    opt('display.visible', 'boolean', false, 'Show Steam and TF2 windows on display.shared_display (requires display.mode shared); changes the default window options and turns off headless Steam graphics.'),
+    opt('display.shared_display', 'string', ':699', 'X display used in shared mode.', { pattern: /^:[0-9]+$/ }),
+    opt('display.screen', 'string', null, 'Xvfb -screen 0 geometry. Default 640x480x24 in textmode, 1x1x24 otherwise.', { nullable: true, pattern: /^[0-9]+x[0-9]+x[0-9]+$/, derive: (c) => (c.game.textmode ? '640x480x24' : '1x1x24') }),
+    opt('display.max_clients', 'integer', 512, 'Xvfb -maxclients for chunked displays.', { values: [64, 128, 256, 512] }),
+    opt('display.per_bot.base', 'integer', 100, 'Display number of bot 0 in per_bot mode (bot N gets :base+N).', { min: 1, max: 60000 }),
+    opt('display.chunked.base', 'integer', 699, 'First display number in chunked mode.', { min: 1, max: 60000 }),
+    opt('display.chunked.bots_per_display', 'integer', 1, 'Bots per chunked display (the old config.js default is 1, its code fallback 25).', { min: 1, max: 512 }),
+    opt('display.chunked.max_displays', 'integer', 12, 'Number of chunked displays.', { min: 1, max: 1000 }),
+    opt('display.pid_dir', 'path', null, 'Where Xvfb pid files go; a pid file is how v2 recognises a server it started. Default <runtime_dir>/xvfb.', { nullable: true, derive: (c) => path.join(c.paths.runtime_dir, 'xvfb') }),
+    opt('display.xvfb', 'string', 'Xvfb', 'Xvfb executable.'),
+    opt('display.socket_dir', 'path', '/tmp/.X11-unix', 'Directory of X sockets X<N>; only tests and dry runs change it.'),
+    opt('display.lock_dir', 'path', '/tmp', 'Directory of X lock files .X<N>-lock; only tests and dry runs change it.'),
+    opt('display.start_timeout_seconds', 'integer', 3, 'How long to wait for a new Xvfb socket.', { min: 1, max: 120 }),
+
+    opt('network.isolate', 'boolean', true, 'Run each bot in its own network namespace catbotns<N> (veth 10.200.<N>.1/.2, NAT through network.uplink) via the root helper. The old panel always did this.'),
+    opt('network.uplink', 'string', null, 'Interface the bot namespaces are NATed out of, usually the VPN tunnel. Default: the interface of the default route, resolved by the root helper.', { nullable: true, pattern: /^[A-Za-z0-9._@:-]{1,15}$/ }),
+    opt('network.dns', 'string[]', ['1.1.1.1', '8.8.8.8'], 'firejail --dns servers for the Steam session.'),
+    opt('network.require_vpn', 'boolean', true, 'Refuse to start bots when no VPN uplink is active (start preflight, phase 4). The old start had --nonordvpnrisk / CAT_ALLOW_NO_VPN=1 to skip it.'),
+
+    opt('root_helper.path', 'path', '/usr/local/libexec/catpanel-root', 'Root-owned copy of helper/catpanel-root that the sudoers rule allows (installed by setup, phase 6). sudo never runs the repository copy: the daemon refuses a helper that is not root-owned or is writable by others.'),
+    opt('root_helper.sudo', 'string', 'sudo', 'sudo executable; the helper is called as sudo -n <path> <verb> <args>.'),
+    opt('jail.firejail', 'string', 'firejail', 'firejail executable.'),
+    opt('jail.private_dev', 'boolean', false, 'Give the Steam session --private-dev instead of --read-write=/dev/shm.'),
+    opt('jail.read_write', 'string[]', ['/opt/cathook', '/opt/catbot-shared-steam', '/opt/steamapps'], 'Paths the session jail may write (--read-write=).'),
+
+    opt('steam.launcher', 'string', '~/.steam/steam/steam.sh', 'Steam launcher as seen inside the jail; ~ is paths.user_home.'),
+    opt('steam.shared_root', 'path', '/opt/catbot-shared-steam', 'Shared Steam install (bind-mounted by setup) that bot homes link or overlay.'),
+    opt('steam.seed_mode', 'enum', 'links', 'links: per-bot Steam dir of symlinks into steam.shared_root with private appcache/config/logs/package/userdata (what bot.js does today); overlay: overlayfs per bot through the root helper (bot.js has this code but never calls it).', { values: ['links', 'overlay'] }),
+    opt('steam.overlay_dir', 'path', '/opt/cathook/steam-overlays', 'upper/work/merged directories for seed_mode overlay. Baked into the root helper as well.'),
+    opt('steam.steamapps_source', 'path', null, 'Host steamapps to share as /opt/steamapps (setup, phase 6). Default: auto-detect under the user\'s Steam install.', { nullable: true }),
+    opt('steam.vgui', 'boolean', true, 'Pass -vgui to Steam (old VGUI client).'),
+    opt('steam.vgui_target_version', 'string', '1689034492', 'Steam client build expected for -vgui; a different build is reported (phase 4).'),
+    opt('steam.window_options', 'string', null, 'Extra Steam arguments. Default: none when visible, otherwise the headless set (-noreactlogin -silent ... -single_core).', { nullable: true, derive: (c) => (c.display.visible ? '' : STEAM_WINDOW_OPTIONS_HEADLESS) }),
+    opt('steam.headless_graphics', 'boolean', true, 'Force Mesa llvmpipe and disable Steam Vulkan layers in the session jail. Ignored when display.visible.'),
+    opt('steam.skip_dbus_run_session', 'boolean', true, 'Start Steam with a dead DBus address instead of dbus-run-session.'),
+    opt('steam.ld_library_path', 'string', '', 'LD_LIBRARY_PATH given to the session jail (the old panel forwarded its own).'),
+    opt('steam.extra_preload', 'string[]', [], 'Extra libraries preloaded into Steam and TF2 (old STEAM_LD_PRELOAD); missing files are skipped, libcatsteamtxtmode.so is never added to TF2.'),
+    opt('steam.txtmode.enabled', 'boolean', false, 'Preload the cat-steamtxtmode shim into Steam. bot.js hard-codes this off today. The shim\'s synthetic hardware identity is never enabled by v2.'),
+    opt('steam.txtmode.hide_windows', 'boolean', true, 'Shim setting CAT_STEAM_TXTMODE_HIDE_WINDOWS.'),
+    opt('steam.txtmode.drop_draws', 'boolean', true, 'Shim setting CAT_STEAM_TXTMODE_DROP_DRAWS.'),
+    opt('steam.txtmode.frame_interval_us', 'integer', 8000, 'Shim setting CAT_STEAM_TXTMODE_FRAME_INTERVAL_US.', { min: 0, max: 1000000 }),
+    opt('steam.txtmode.library', 'path', null, 'Shim library (32-bit). Default: first existing of <cathook_root>/botpanel/cat-steamtxtmode/bin/lib64/libcatsteamtxtmode.so, <cathook_root>/lib64/libcatsteamtxtmode.so.', { nullable: true }),
+    opt('steam.txtmode.library64', 'path', null, 'Shim library (64-bit). Default: <cathook_root>/botpanel/cat-steamtxtmode/bin/libx64/libcatsteamtxtmode.so if present.', { nullable: true }),
+    opt('steam.webhelper.trim', 'boolean', true, 'CAT_STM_WEBHELPER_TRIM for the session jail.'),
+    opt('steam.webhelper.single', 'boolean', false, 'CAT_STM_WEBHELPER_SINGLE for the session jail.'),
+    opt('steam.webhelper.nosandbox', 'boolean', true, 'CAT_STM_WEBHELPER_NOSANDBOX for the session jail.'),
+    opt('steam.webhelper.cleanup', 'boolean', false, 'Kill steamwebhelper once Steam is ready (phase 4).'),
+    opt('steam.webhelper.cleanup_seconds', 'integer', 10, 'Delay before the webhelper cleanup.', { min: 0, max: 3600 }),
+    opt('steam.client_initialized_game_delay_seconds', 'integer', 8, 'Delay between Steam ready (logon OK and System startup time) and the TF2 launch.', { min: 0, max: 3600 }),
+    opt('steam.logged_in_game_delay_seconds', 'integer', 10, 'Delay used when Steam is ready by logon state alone (phase 4).', { min: 0, max: 3600 }),
+    opt('steam.login_ui_timeout_seconds', 'integer', 0, 'Restart Steam if it sits at the login UI this long; 0 disables (phase 4).', { min: 0, max: 86400 }),
+    opt('steam.assume_ready_seconds', 'integer', 0, 'Treat Steam as ready after this long without a readiness marker; 0 disables.', { min: 0, max: 86400 }),
+    opt('steam.startup_hard_timeout_seconds', 'integer', 900, 'Give up on a Steam start that has not become ready after this long.', { min: 1, max: 86400 }),
+
+    opt('game.tf2_path', 'path', '/opt/steamapps/common/Team Fortress 2', 'Shared TF2 install.'),
+    opt('game.tf2_overlay', 'boolean', true, 'Run TF2 from a per-bot symlink tree <home>/pup_tf2 with a private tf/cfg and videoconfig.'),
+    opt('game.textmode', 'boolean', true, 'Textmode TF2: software Mesa, mimalloc tuning, -noshaderapi -nomouse -particles 0, textmode cathook library.'),
+    opt('game.launch_mode', 'enum', 'direct', 'direct: TF2 is started inside the Steam jail with firejail --join. The old steam mode (-applaunch 440 with localconfig.vdf launch options) is not ported.', { values: ['direct'] }),
+    opt('game.binary', 'string', './tf_linux64', 'TF2 executable, relative to the TF2 directory.'),
+    opt('game.window_options', 'string', null, 'TF2 window arguments. Default -gl -silent -sw -w 640 -h 480, or -gl -sw -w 1280 -h 720 when visible.', { nullable: true, derive: (c) => (c.display.visible ? GAME_WINDOW_OPTIONS_VISIBLE : GAME_WINDOW_OPTIONS_HEADLESS) }),
+    opt('game.fps_max', 'integer', 30, 'TF2 +fps_max; 0 removes the cap.', { min: 0, max: 1000 }),
+    opt('game.low_priority', 'boolean', true, 'Pass -low to TF2.'),
+    opt('game.sound', 'boolean', false, 'Leave TF2 sound on (drops -nosound in textmode).'),
+    opt('game.core_dumps', 'boolean', false, 'Run TF2 with ulimit -c unlimited (crash bundles keep the core, phase 5).'),
+    opt('game.gdb_crash_reports', 'boolean', false, 'Attach gdb backtraces to crash reports (phase 5).'),
+    opt('game.port_base', 'integer', 30000, 'Port block of bot 0; bot N uses base + N*stride: -port, tv_port = +1, clientport +2 .. +stride-1.', { min: 1024, max: 65535 }),
+    opt('game.port_stride', 'integer', 10, 'Ports per bot.', { min: 10, max: 1000 }),
+    opt('game.start_timeout_seconds', 'integer', 20, 'Seconds for the TF2 process to appear after launch.', { min: 1, max: 3600 }),
+    opt('game.dxvk_log_level', 'string', 'none', 'DXVK_LOG_LEVEL in textmode.', { pattern: /^[a-z]+$/ }),
+    opt('game.lavapipe_icd', 'path', '/usr/share/vulkan/icd.d/lvp_icd.json', 'Vulkan ICD forced in textmode when the file exists.'),
+    opt('game.attach_delay_seconds', 'integer', 0, 'CATHOOK_ATTACH_DELAY_SECONDS for TF2.', { min: 0, max: 3600 }),
+    opt('game.library', 'path', null, 'cathook library staged as the TF2 preload. Default: first existing of <cathook_root>/bin/libcathooktextmode.so, libcathook-textmode.so (textmode) or libcathook.so.', { nullable: true }),
+
+    opt('ipc.timeout_seconds', 'integer', 300, 'Time for a launched TF2 to show up as an IPC peer before the bot is restarted.', { min: 1, max: 86400 }),
+    opt('ipc.stale_seconds', 'integer', 45, 'IPC heartbeat age that counts as stale (phase 4).', { min: 1, max: 86400 }),
+    opt('ipc.identity_timeout_seconds', 'integer', 60, 'Restart when the IPC peer has no identity this long (phase 4).', { min: 0, max: 86400 }),
+    opt('ipc.missing_hard_limit_seconds', 'integer', 180, 'Restart when the IPC peer is missing this long (phase 4).', { min: 0, max: 86400 }),
+
+    opt('log.debug', 'boolean', false, 'Write debug records (launch details, preload paths) to the structured logs.'),
+    opt('log.max_bytes', 'integer', 10485760, 'Size at which a log file is rotated to <name>.1.', { min: 4096, max: 1073741824 }),
+    opt('log.keep', 'integer', 5, 'Rotated generations kept per log file.', { min: 1, max: 100 })
+];
+
+const SCHEMA_BY_KEY = new Map(SCHEMA.map((entry) => [entry.key, entry]));
+
+export const LEGACY_ENV = [
+    { name: 'CAT_ALLOW_NO_VPN', status: 'mapped', key: 'network.require_vpn', note: '1 = require_vpn false.' },
+    { name: 'CAT_AUTO_RESTART_MAX_FAILURES', status: 'mapped', key: 'restart.max_failures' },
+    { name: 'CAT_AUTO_RESTART_STABLE_SECONDS', status: 'mapped', key: 'restart.stable_seconds' },
+    { name: 'CAT_AUTO_RESTART_WINDOW_SECONDS', status: 'mapped', key: 'restart.window_seconds' },
+    { name: 'CAT_BOT_ID', status: 'emitted', note: 'Set by the panel in the TF2 environment, not a setting.' },
+    { name: 'CAT_BOT_NAME', status: 'emitted', note: 'Set by the panel in the TF2 environment, not a setting.' },
+    { name: 'CAT_BOT_START_DELAY_SECONDS', status: 'mapped', key: 'scheduler.start_delay_seconds' },
+    { name: 'CAT_BOT_TF2_OVERLAY', status: 'mapped', key: 'game.tf2_overlay' },
+    { name: 'CAT_CHUNKED_X_DISPLAY', status: 'mapped', key: 'display.mode', note: '1 = chunked (only when per-bot displays are off in ch-settings.json).' },
+    { name: 'CAT_CHUNKED_X_DISPLAY_BASE', status: 'mapped', key: 'display.chunked.base' },
+    { name: 'CAT_CHUNKED_X_DISPLAY_BOTS_PER_DISPLAY', status: 'mapped', key: 'display.chunked.bots_per_display' },
+    { name: 'CAT_CHUNKED_X_DISPLAY_MAX_CLIENTS', status: 'mapped', key: 'display.max_clients' },
+    { name: 'CAT_CHUNKED_X_DISPLAY_MAX_DISPLAYS', status: 'mapped', key: 'display.chunked.max_displays' },
+    { name: 'CAT_CHUNKED_X_DISPLAY_PID_DIR', status: 'mapped', key: 'display.pid_dir' },
+    { name: 'CAT_DEBUG_INJECTION', status: 'mapped', key: 'log.debug' },
+    { name: 'CAT_DEFAULT_DISPLAY', status: 'mapped', key: 'display.shared_display' },
+    { name: 'CAT_DISCORD_WEBHOOK', status: 'deferred', key: 'discord.webhook', note: 'Discord webhooks are a later phase; the old panel also read ../discord.webhook.' },
+    { name: 'CAT_DISPLAY', status: 'mapped', key: 'display.shared_display', note: 'start used it for the visible-window display.' },
+    { name: 'CAT_DISPLAY_BACKEND', status: 'dropped', note: 'xpra|xvfb for the shared display started by start. v2 starts only per-bot or chunked Xvfb; in shared mode the display is started outside v2.' },
+    { name: 'CAT_DXVK_LOG_LEVEL', status: 'mapped', key: 'game.dxvk_log_level' },
+    { name: 'CAT_FIREJAIL_NET', status: 'obsolete', note: 'bot.js computes FIREJAIL_NET but never uses it; the session always used --netns=catbotns<N>. See network.isolate.' },
+    { name: 'CAT_FIREJAIL_PRIVATE_DEV', status: 'mapped', key: 'jail.private_dev' },
+    { name: 'CAT_GAME_CORE_DUMPS', status: 'mapped', key: 'game.core_dumps', note: 'start did not forward it, so it never reached bot.js under sudo.' },
+    { name: 'CAT_GAME_FPS_MAX', status: 'mapped', key: 'game.fps_max' },
+    { name: 'CAT_GAME_LOW_PRIORITY', status: 'mapped', key: 'game.low_priority' },
+    { name: 'CAT_GAME_PORT_BASE', status: 'mapped', key: 'game.port_base' },
+    { name: 'CAT_GAME_PORT_STRIDE', status: 'mapped', key: 'game.port_stride' },
+    { name: 'CAT_GAME_SOUND', status: 'mapped', key: 'game.sound' },
+    { name: 'CAT_GAME_START_TIMEOUT_SECONDS', status: 'mapped', key: 'game.start_timeout_seconds' },
+    { name: 'CAT_GAME_WINDOW_OPTIONS', status: 'mapped', key: 'game.window_options' },
+    { name: 'CAT_GDB_CRASH_REPORTS', status: 'mapped', key: 'game.gdb_crash_reports' },
+    { name: 'CAT_INSTALL_XPRA_REPO', status: 'dropped', note: 'xpra package installation in start; v2 does not install or manage xpra.' },
+    { name: 'CAT_IPC_BIND', status: 'mapped', key: 'web.bind', note: 'Despite the name it is the web panel bind address (app.js). Default changes from 0.0.0.0 to 127.0.0.1.' },
+    { name: 'CAT_IPC_IDENTITY_TIMEOUT_SECONDS', status: 'mapped', key: 'ipc.identity_timeout_seconds' },
+    { name: 'CAT_IPC_MISSING_HARD_LIMIT_SECONDS', status: 'mapped', key: 'ipc.missing_hard_limit_seconds' },
+    { name: 'CAT_IPC_PORT', status: 'mapped', key: 'web.port', note: 'Web panel port (app.js).' },
+    { name: 'CAT_IPC_STALE_SECONDS', status: 'mapped', key: 'ipc.stale_seconds' },
+    { name: 'CAT_IPC_TIMEOUT_SECONDS', status: 'mapped', key: 'ipc.timeout_seconds' },
+    { name: 'CAT_LAVAPIPE_VK_ICD', status: 'mapped', key: 'game.lavapipe_icd' },
+    { name: 'CAT_PANEL_USER_HOME', status: 'mapped', key: 'paths.user_home' },
+    { name: 'CAT_PER_BOT_X_DISPLAY', status: 'mapped', key: 'display.mode', note: '1 = per_bot.' },
+    { name: 'CAT_PER_BOT_X_DISPLAY_BASE', status: 'mapped', key: 'display.per_bot.base' },
+    { name: 'CAT_PER_BOT_X_SCREEN', status: 'mapped', key: 'display.screen' },
+    { name: 'CAT_PRESERVE_START_LOCK', status: 'dropped', note: 'start-internal lock handover to stop; the v2 CLI uses its pid file.' },
+    { name: 'CAT_PROCESS_TABLE_CACHE_MS', status: 'obsolete', note: 'Process table scan cache; v2 owns its child processes and does not scan the process table.' },
+    { name: 'CAT_RUNTIME_DIR', status: 'mapped', key: 'paths.runtime_dir' },
+    { name: 'CAT_RUNTIME_KILL_GRACE_SECONDS', status: 'mapped', key: 'bots.kill_grace_seconds' },
+    { name: 'CAT_SKIP_DBUS_RUN_SESSION', status: 'mapped', key: 'steam.skip_dbus_run_session', note: 'Also exported into the session jail, as before.' },
+    { name: 'CAT_SKIP_XPRA_CONFIG', status: 'dropped', note: 'xpra Xorg config handling in start.' },
+    { name: 'CAT_START_CLEANUP', status: 'dropped', note: 'start-internal: run ./stop before starting.' },
+    { name: 'CAT_START_PID', status: 'dropped', note: 'start-internal pid handover to stop.' },
+    { name: 'CAT_STEAMAPPS_PATH', status: 'mapped', key: 'steam.steamapps_source' },
+    { name: 'CAT_STEAM_BOOT_CONCURRENCY', status: 'mapped', key: 'scheduler.steam_boot_concurrency' },
+    { name: 'CAT_STEAM_BOOT_DELAY_SECONDS', status: 'mapped', key: 'scheduler.steam_boot_delay_seconds' },
+    { name: 'CAT_STEAM_CLIENT_INITIALIZED_GAME_DELAY_SECONDS', status: 'mapped', key: 'steam.client_initialized_game_delay_seconds' },
+    { name: 'CAT_STEAM_HEADLESS_GRAPHICS', status: 'mapped', key: 'steam.headless_graphics' },
+    { name: 'CAT_STEAMID32', status: 'emitted', note: 'Set by the panel in the TF2 environment from the Steam logon.' },
+    { name: 'CAT_STEAM_LOGGED_IN_GAME_DELAY_SECONDS', status: 'mapped', key: 'steam.logged_in_game_delay_seconds' },
+    { name: 'CAT_STEAM_LOGIN_UI_TIMEOUT_SECONDS', status: 'mapped', key: 'steam.login_ui_timeout_seconds' },
+    { name: 'CAT_STEAM_OVERLAY', status: 'mapped', key: 'steam.seed_mode', note: 'bot.js only uses it to decide whether to unmount at teardown; the overlay mount itself is never called (seed_mode links).' },
+    { name: 'CAT_STEAM_OVERLAY_DIR', status: 'mapped', key: 'steam.overlay_dir' },
+    { name: 'CAT_STEAM_READY_SECONDS', status: 'mapped', key: 'steam.assume_ready_seconds' },
+    { name: 'CAT_STEAM_ROOT', status: 'mapped', key: 'steam.steamapps_source', note: 'bot.js used <CAT_STEAM_ROOT>/steamapps.' },
+    { name: 'CAT_STEAM_STARTUP_HARD_TIMEOUT_SECONDS', status: 'mapped', key: 'steam.startup_hard_timeout_seconds' },
+    { name: 'CAT_STEAM_TXTMODE', status: 'mapped', key: 'steam.txtmode.enabled', note: 'start computes it, bot.js ignores it (STEAM_TXTMODE_ENABLED = false) and exports 0 into the jail.' },
+    { name: 'CAT_STEAM_TXTMODE_DROP_DRAWS', status: 'mapped', key: 'steam.txtmode.drop_draws' },
+    { name: 'CAT_STEAM_TXTMODE_FRAME_INTERVAL_US', status: 'mapped', key: 'steam.txtmode.frame_interval_us' },
+    { name: 'CAT_STEAM_TXTMODE_HARDWARE_RANDOMIZE', status: 'dropped', note: 'Hardware-fingerprint spoofing is out of scope; v2 never sets it.' },
+    { name: 'CAT_STEAM_TXTMODE_HARDWARE_SEED', status: 'dropped', note: 'Hardware-fingerprint spoofing is out of scope; v2 never sets it in the jail or the TF2 environment.' },
+    { name: 'CAT_STEAM_TXTMODE_HIDE_WINDOWS', status: 'mapped', key: 'steam.txtmode.hide_windows' },
+    { name: 'CAT_STEAM_TXTMODE_LIBRARY', status: 'mapped', key: 'steam.txtmode.library' },
+    { name: 'CAT_STEAM_TXTMODE_LIBRARY64', status: 'mapped', key: 'steam.txtmode.library64' },
+    { name: 'CAT_STEAM_TXTMODE_PRELOAD', status: 'emitted', note: 'Exported into the session jail (the shim preload list), not a setting.' },
+    { name: 'CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE', status: 'dropped', note: 'Hardware-fingerprint spoofing is out of scope; v2 never sets it in the jail or the TF2 environment.' },
+    { name: 'CAT_STEAM_TXTMODE_TRIM_WEBHELPER', status: 'obsolete', note: 'Read by bot.js but never used or exported.' },
+    { name: 'CAT_STEAM_VGUI', status: 'mapped', key: 'steam.vgui' },
+    { name: 'CAT_STEAM_VGUI_TARGET_VERSION', status: 'mapped', key: 'steam.vgui_target_version' },
+    { name: 'CAT_STEAM_WEB_API_KEY', status: 'deferred', key: 'ban_tracker.steam_web_api_key', note: 'Ban tracker is a later phase.' },
+    { name: 'CAT_STEAMWEBHELPER_CLEANUP', status: 'mapped', key: 'steam.webhelper.cleanup' },
+    { name: 'CAT_STEAMWEBHELPER_CLEANUP_SECONDS', status: 'mapped', key: 'steam.webhelper.cleanup_seconds' },
+    { name: 'CAT_STEAM_WINDOW_OPTIONS', status: 'mapped', key: 'steam.window_options' },
+    { name: 'CAT_STM_WEBHELPER_NOSANDBOX', status: 'mapped', key: 'steam.webhelper.nosandbox' },
+    { name: 'CAT_STM_WEBHELPER_SINGLE', status: 'mapped', key: 'steam.webhelper.single' },
+    { name: 'CAT_STM_WEBHELPER_TRIM', status: 'mapped', key: 'steam.webhelper.trim' },
+    { name: 'CAT_TEXTMODE_GAME', status: 'mapped', key: 'game.textmode' },
+    { name: 'CAT_TF2_LAUNCH_MODE', status: 'mapped', key: 'game.launch_mode', note: 'Only direct is ported.' },
+    { name: 'CAT_TF2_PATH', status: 'mapped', key: 'game.tf2_path' },
+    { name: 'CAT_VISIBLE_WINDOWS', status: 'mapped', key: 'display.visible' },
+    { name: 'CAT_XPRA_DISPLAY', status: 'dropped', note: 'xpra shared display; start it yourself and use display.mode shared.' },
+    { name: 'CAT_XPRA_LOG', status: 'dropped', note: 'xpra log scanned for the X client cap; v2 does not run xpra.' },
+    { name: 'CAT_XPRA_REPO_CHANNEL', status: 'dropped', note: 'xpra package repository choice in start.' },
+    { name: 'CAT_XPRA_SCREEN', status: 'dropped', note: 'xpra screen geometry.' },
+    { name: 'CAT_XPRA_XORG_CONF', status: 'dropped', note: 'xpra Xorg config path.' },
+    { name: 'CAT_X_SCREEN', status: 'mapped', key: 'display.screen' },
+    { name: 'CAT_XVFB_DISPLAY', status: 'mapped', key: 'display.shared_display', note: 'start\'s shared Xvfb display; v2 does not start that server.' },
+    { name: 'CAT_XVFB_LOG', status: 'obsolete', note: 'v2 writes Xvfb output to <logs_dir>/xvfb-<N>.log.' },
+    { name: 'CAT_XVFB_MAX_CLIENTS', status: 'mapped', key: 'display.max_clients' },
+    { name: 'CAT_XVFB_PID_FILE', status: 'mapped', key: 'display.pid_dir' },
+    { name: 'CAT_XVFB_SCREEN', status: 'dropped', note: 'Geometry of start\'s shared Xvfb, which v2 does not start; per-bot and chunked servers use display.screen.' },
+    { name: 'CATHOOK_ROOT', status: 'mapped', key: 'paths.cathook_root', note: 'Not CAT_*, read by bot.js.' },
+    { name: 'CATHOOK_ATTACH_DELAY_SECONDS', status: 'mapped', key: 'game.attach_delay_seconds', note: 'Not CAT_*, read by bot.js.' },
+    { name: 'CATHOOK_NET_INTERFACE', status: 'mapped', key: 'network.uplink', note: 'Not CAT_*, exported by start after the VPN check.' },
+    { name: 'STEAM_LD_PRELOAD', status: 'mapped', key: 'steam.extra_preload', note: 'Not CAT_*, colon list.' },
+    { name: 'LD_LIBRARY_PATH', status: 'mapped', key: 'steam.ld_library_path', note: 'The panel\'s own LD_LIBRARY_PATH was forwarded into the jail.' },
+    { name: 'DISPLAY', status: 'mapped', key: 'display.shared_display', note: 'bot.js preferred DISPLAY over CAT_DEFAULT_DISPLAY.' }
+];
+
+export class ConfigError extends Error {
+    constructor(problems, source) {
+        super(`invalid configuration${source ? ` in ${source}` : ''}:\n  ${problems.join('\n  ')}`);
+        this.name = 'ConfigError';
+        this.problems = problems;
+    }
+}
+
+function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function getPath(object, key) {
+    let node = object;
+    for (const part of key.split('.')) {
+        if (!isPlainObject(node) || !Object.hasOwn(node, part))
+            return undefined;
+        node = node[part];
+    }
+    return node;
+}
+
+export function setPath(object, key, value) {
+    const parts = key.split('.');
+    let node = object;
+    for (const part of parts.slice(0, -1)) {
+        if (!isPlainObject(node[part]))
+            node[part] = {};
+        node = node[part];
+    }
+    node[parts.at(-1)] = value;
+}
+
+function leafKeys(object, prefix = '') {
+    const keys = [];
+    for (const [name, value] of Object.entries(object)) {
+        const key = prefix ? `${prefix}.${name}` : name;
+        if (isPlainObject(value) && !SCHEMA_BY_KEY.has(key))
+            keys.push(...leafKeys(value, key));
+        else
+            keys.push(key);
+    }
+    return keys;
+}
+
+function checkValue(entry, value) {
+    if (value === null)
+        return entry.nullable ? null : 'must not be null';
+    const describe = (text) => `must be ${text}, got ${JSON.stringify(value)}`;
+    switch (entry.type) {
+    case 'boolean':
+        return typeof value === 'boolean' ? null : describe('true or false');
+    case 'integer':
+        if (!Number.isSafeInteger(value))
+            return describe('an integer');
+        if (entry.values && !entry.values.includes(value))
+            return describe(`one of ${entry.values.join(', ')}`);
+        if (entry.min !== undefined && value < entry.min)
+            return describe(`>= ${entry.min}`);
+        if (entry.max !== undefined && value > entry.max)
+            return describe(`<= ${entry.max}`);
+        return null;
+    case 'string':
+    case 'path':
+        if (typeof value !== 'string')
+            return describe('a string');
+        if (entry.type === 'path' && !value)
+            return describe('a non-empty path');
+        if (entry.pattern && !entry.pattern.test(value))
+            return describe(`a string matching ${entry.pattern}`);
+        return null;
+    case 'enum':
+        return entry.values.includes(value) ? null : describe(`one of ${entry.values.map((v) => JSON.stringify(v)).join(', ')}`);
+    case 'string[]':
+        if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item))
+            return describe('a list of non-empty strings');
+        return null;
+    case 'integer[]':
+        if (!Array.isArray(value) || value.some((item) => !Number.isSafeInteger(item)))
+            return describe('a list of integers');
+        if (entry.nonEmpty && value.length === 0)
+            return describe('a non-empty list');
+        if (value.some((item) => (entry.min !== undefined && item < entry.min) || (entry.max !== undefined && item > entry.max)))
+            return describe(`a list of integers between ${entry.min} and ${entry.max}`);
+        return null;
+    default:
+        return `has unknown schema type ${entry.type}`;
+    }
+}
+
+function deepFreeze(object) {
+    for (const value of Object.values(object)) {
+        if (value && typeof value === 'object')
+            deepFreeze(value);
+    }
+    return Object.freeze(object);
+}
+
+function mergeInto(target, source) {
+    for (const [name, value] of Object.entries(source)) {
+        if (isPlainObject(value) && isPlainObject(target[name]))
+            mergeInto(target[name], value);
+        else
+            target[name] = isPlainObject(value) ? mergeInto({}, value) : value;
+    }
+    return target;
+}
+
+export function mergeConfig(...layers) {
+    return layers.reduce((merged, layer) => mergeInto(merged, layer || {}), {});
+}
+
+export function validateConfig(input = {}, { source = '', home = os.homedir() } = {}) {
+    const problems = [];
+    if (!isPlainObject(input))
+        throw new ConfigError(['top level must be a JSON object'], source);
+    for (const key of leafKeys(input)) {
+        if (!SCHEMA_BY_KEY.has(key))
+            problems.push(`${key}: unknown key`);
+    }
+    const config = {};
+    for (const entry of SCHEMA) {
+        const given = getPath(input, entry.key);
+        let value = given === undefined ? structuredClone(entry.default) : given;
+        const problem = checkValue(entry, value);
+        if (problem) {
+            problems.push(`${entry.key}: ${problem}`);
+            continue;
+        }
+        if (entry.type === 'path' && value !== null)
+            value = path.resolve(expandHome(value, home));
+        setPath(config, entry.key, value);
+    }
+    if (problems.length)
+        throw new ConfigError(problems, source);
+    for (const entry of SCHEMA) {
+        if (entry.derive && getPath(config, entry.key) === null)
+            setPath(config, entry.key, entry.derive(config));
+    }
+    if (config.display.visible && config.display.mode !== 'shared')
+        problems.push(`display.visible: needs display.mode "shared" (got "${config.display.mode}"); visible windows go to display.shared_display`);
+    const lastBotPorts = config.game.port_base + 200 * config.game.port_stride + config.game.port_stride - 1;
+    if (lastBotPorts > 65535)
+        problems.push(`game.port_base/game.port_stride: bot 200 would need port ${lastBotPorts} > 65535`);
+    if (problems.length)
+        throw new ConfigError(problems, source);
+    return deepFreeze(config);
+}
+
+export function readConfigFile(file, { required = false } = {}) {
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+        if (error.code === 'ENOENT' && !required)
+            return {};
+        throw new ConfigError([`cannot read: ${error.message}`], file);
+    }
+    try {
+        return JSON.parse(text);
+    } catch (error) {
+        throw new ConfigError([`not valid JSON: ${error.message}`], file);
+    }
+}
+
+export function loadConfig({ file = DEFAULT_CONFIG_PATH, required = false, overrides = {}, home } = {}) {
+    const fromFile = readConfigFile(file, { required });
+    return validateConfig(mergeConfig(fromFile, overrides), { source: file, home });
+}
+
+export function defaultsObject() {
+    const object = {};
+    for (const entry of SCHEMA)
+        setPath(object, entry.key, structuredClone(entry.default));
+    return object;
+}
+
+export function schemaEntry(key) {
+    return SCHEMA_BY_KEY.get(key);
+}
+
+function formatDefault(entry) {
+    if (entry.default === null)
+        return 'derived';
+    return '`' + JSON.stringify(entry.default) + '`';
+}
+
+export function describeSchema() {
+    const legacyByKey = new Map();
+    for (const item of LEGACY_ENV) {
+        if (item.status === 'mapped')
+            legacyByKey.set(item.key, [...(legacyByKey.get(item.key) || []), item.name]);
+    }
+    const lines = ['| key | type | default | replaces | description |', '|---|---|---|---|---|'];
+    for (const entry of SCHEMA) {
+        const type = entry.type === 'enum' ? entry.values.join(' \\| ') : entry.type;
+        const replaces = (legacyByKey.get(entry.key) || []).join(', ');
+        lines.push(`| \`${entry.key}\` | ${type} | ${formatDefault(entry)} | ${replaces} | ${entry.doc.replace(/\|/g, '\\|')} |`);
+    }
+    return lines.join('\n');
+}
+
+export function describeLegacy() {
+    const lines = ['| variable | status | v2 key | note |', '|---|---|---|---|'];
+    for (const item of LEGACY_ENV)
+        lines.push(`| \`${item.name}\` | ${item.status} | ${item.key ? '`' + item.key + '`' : ''} | ${(item.note || '').replace(/\|/g, '\\|')} |`);
+    return lines.join('\n');
+}
+
+export function describeConfigMarkdown() {
+    return [
+        '# catpanel configuration',
+        '',
+        `One JSON file, default \`~/.config/catpanel/config.json\` (\`--config FILE\` overrides). Environment variables are not read. Unknown keys and wrong types are errors. Generated by \`v2/bin/catpanel config docs\`; \`node --test v2/test\` fails when this file is out of date.`,
+        '',
+        '## Keys',
+        '',
+        describeSchema(),
+        '',
+        '## Old environment variables',
+        '',
+        'Every `CAT_*` name that `catbot-ipc-web-panel-main/forever/bot.js` and `start` contain (checked by a test that greps both files), plus the non-`CAT_` variables bot.js read. mapped: replaced by the key; emitted: the panel sets it for Steam or TF2, it is not a setting; dropped: not carried over; deferred: feature of a later phase, no key yet; obsolete: had no effect or is replaced by a v2 mechanism.',
+        '',
+        describeLegacy(),
+        ''
+    ].join('\n');
+}
+

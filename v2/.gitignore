@@ -1,0 +1,5 @@
+!bin/
+!bin/catpanel
+state/
+dry-run-state/
+*.log

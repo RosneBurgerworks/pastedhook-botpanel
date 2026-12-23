@@ -1,0 +1,120 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = process.env.CATPANEL_FAKE_ROOT;
+if (!root) {
+    console.error('fake firejail: CATPANEL_FAKE_ROOT is not set');
+    process.exit(2);
+}
+const args = process.argv.slice(2);
+const options = [];
+let index = 0;
+while (index < args.length && args[index].startsWith('--'))
+    options.push(args[index++]);
+const command = args.slice(index);
+const jails = path.join(root, 'jails');
+
+function option(name) {
+    const prefix = `--${name}=`;
+    const found = options.find((entry) => entry.startsWith(prefix));
+    return found === undefined ? null : found.slice(prefix.length);
+}
+
+function alive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function privateTmp(tmp, value, visible) {
+    if (value === '/tmp')
+        return tmp;
+    let text = value;
+    visible.forEach((prefix, position) => {
+        text = text.split(prefix).join(`\u0000${position}\u0000`);
+    });
+    text = text.split('/tmp/').join(`${tmp}/`);
+    visible.forEach((prefix, position) => {
+        text = text.split(`\u0000${position}\u0000`).join(prefix);
+    });
+    return text;
+}
+
+function visiblePaths(home) {
+    return [home, root].filter(Boolean).sort((left, right) => right.length - left.length);
+}
+
+function run(argv, env, cleanup) {
+    if (!argv.length) {
+        console.error('fake firejail: no command');
+        process.exit(2);
+    }
+    const child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit' });
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+        process.on(signal, () => {
+            try {
+                child.kill(signal);
+            } catch {
+            }
+        });
+    }
+    child.on('error', (error) => {
+        console.error(`fake firejail: cannot run ${argv[0]}: ${error.message}`);
+        cleanup();
+        process.exit(1);
+    });
+    child.on('exit', (code, signal) => {
+        cleanup();
+        process.exit(code ?? 128 + (os.constants.signals[signal] || 0));
+    });
+}
+
+const join = option('join');
+if (join !== null) {
+    let pid = 0;
+    try {
+        pid = Number.parseInt(fs.readFileSync(path.join(jails, join, 'pid'), 'utf8'), 10);
+    } catch {
+    }
+    if (!alive(pid)) {
+        console.error(`Error: cannot find sandbox ${join}`);
+        process.exit(1);
+    }
+    const tmp = path.join(jails, join, 'tmp');
+    let home = null;
+    try {
+        home = fs.readFileSync(path.join(jails, join, 'home'), 'utf8');
+    } catch {
+    }
+    const visible = visiblePaths(home);
+    run(command.map((arg) => privateTmp(tmp, arg, visible).replace(/\bLD_PRELOAD=/g, 'CATPANEL_FAKE_PRELOAD=')), { ...process.env }, () => {});
+} else {
+    const name = option('name');
+    if (!name || !/^b[0-9]{1,3}$/.test(name)) {
+        console.error('fake firejail: a session needs --name=b<N>');
+        process.exit(2);
+    }
+    const dir = path.join(jails, name);
+    const tmp = path.join(dir, 'tmp');
+    fs.mkdirSync(tmp, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'pid'), `${process.pid}\n`);
+    fs.writeFileSync(path.join(dir, 'argv.json'), JSON.stringify(process.argv.slice(2), null, 1) + '\n');
+    const home = option('private');
+    fs.writeFileSync(path.join(dir, 'home'), home || '');
+    const visible = visiblePaths(home);
+    const env = { ...process.env };
+    for (const entry of options) {
+        if (!entry.startsWith('--env='))
+            continue;
+        const body = entry.slice('--env='.length);
+        const equals = body.indexOf('=');
+        env[body.slice(0, equals)] = privateTmp(tmp, body.slice(equals + 1), visible);
+    }
+    run(command.map((arg) => privateTmp(tmp, arg, visible)), env, () => fs.rmSync(path.join(dir, 'pid'), { force: true }));
+}

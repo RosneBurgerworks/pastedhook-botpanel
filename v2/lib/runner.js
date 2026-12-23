@@ -1,0 +1,344 @@
+import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Supervisor, policyFromConfig, describeState } from './supervisor.js';
+import { readAccounts, accountForBot } from './accounts.js';
+import { prepareBotHome } from './home.js';
+import { steamSessionCommand, gameJoinCommand, jailPath, assertNoSecretInArgv } from './jail.js';
+import { steamSessionSpec, steamPreloadValue, txtmodeLibraryCandidates, createSteamProgress, STEAM_LOG_FILES } from './steam.js';
+import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLibraryCandidates, stagePreload, GAME_STARTUP_FATAL_PATTERNS } from './game.js';
+import { createRawLog } from './log.js';
+import { lineSplitter, tailFiles } from './tail.js';
+import { botName } from './paths.js';
+
+export class BotRunner extends EventEmitter {
+    constructor({ botId, config, displays, rootctl, logger, mode = 'real', extraEnv = {}, now = Date.now, prepareHome = prepareBotHome }) {
+        super();
+        this.prepareHome = prepareHome;
+        this.botId = botId;
+        this.name = botName(botId);
+        this.config = config;
+        this.displays = displays;
+        this.rootctl = rootctl;
+        this.logger = logger;
+        this.mode = mode;
+        this.extraEnv = extraEnv;
+        this.now = now;
+        this.timers = new Map();
+        this.children = { steam: null, game: null };
+        this.chain = Promise.resolve();
+        this.history = [];
+        this.home = null;
+        this.account = null;
+        this.stagedPreload = null;
+        this.tailer = null;
+        this.raw = {
+            steam: createRawLog(path.join(config.paths.logs_dir, `${this.name}.steam.log`), { maxBytes: config.log.max_bytes, keep: config.log.keep }),
+            game: createRawLog(path.join(config.paths.logs_dir, `${this.name}.game.log`), { maxBytes: config.log.max_bytes, keep: config.log.keep })
+        };
+        this.supervisor = new Supervisor(botId, policyFromConfig(config), { now });
+        this.supervisor.on('transition', (entry) => {
+            this.history.push(entry);
+            if (this.history.length > 200)
+                this.history.shift();
+            this.logger.info(`state ${entry.from} -> ${entry.to}`, { reason: entry.reason, attempt: entry.attempt, event: entry.event });
+            this.emit('transition', entry);
+        });
+        this.supervisor.on('effect', (effect, state) => this.execute(effect, state));
+    }
+
+    get state() {
+        return this.supervisor.state;
+    }
+
+    dispatch(event) {
+        this.supervisor.dispatch(event);
+    }
+
+    start(reason) {
+        this.dispatch({ type: 'start', reason });
+    }
+
+    stop(reason) {
+        this.dispatch({ type: 'stop', reason });
+    }
+
+    restart(reason) {
+        this.dispatch({ type: 'restart', reason });
+    }
+
+    jailHome() {
+        return this.mode === 'dry' ? this.home.home : this.config.paths.user_home;
+    }
+
+    status() {
+        return {
+            ...describeState(this.state, this.now()),
+            pids: { steam: this.children.steam?.pid ?? null, game: this.children.game?.pid ?? null },
+            home: this.home?.home ?? null,
+            logs: { structured: this.logger.file, steam: this.raw.steam.file, game: this.raw.game.file }
+        };
+    }
+
+    waitFor(predicate, timeoutMs) {
+        const test = typeof predicate === 'string' ? (state) => state.name === predicate : predicate;
+        if (test(this.state))
+            return Promise.resolve(this.state);
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.off('transition', listener);
+                reject(new Error(`${this.name}: timed out after ${timeoutMs}ms waiting (state ${this.state.name}: ${this.state.reason ?? ''})`));
+            }, timeoutMs);
+            const listener = () => {
+                if (test(this.state)) {
+                    clearTimeout(timer);
+                    this.off('transition', listener);
+                    resolve(this.state);
+                }
+            };
+            this.on('transition', listener);
+        });
+    }
+
+    queue(attempt, expected, work, onError) {
+        this.chain = this.chain.then(async () => {
+            if (this.state.attempt !== attempt || this.state.name !== expected)
+                return;
+            let event;
+            try {
+                event = await work();
+            } catch (error) {
+                this.logger.error(`${expected} failed: ${error.message}`);
+                event = onError(error);
+            }
+            this.dispatch({ ...event, attempt });
+        });
+    }
+
+    execute(effect, state) {
+        const attempt = state.attempt;
+        switch (effect.type) {
+        case 'prepare':
+            this.queue(attempt, 'preparing', () => this.prepare(), (error) => ({ type: 'prepare_failed', error: error.message }));
+            break;
+        case 'acquire_display':
+            this.queue(attempt, 'display', async () => {
+                const display = await this.displays.acquire(this.botId);
+                this.display = display.display;
+                return { type: 'display_ready', display: display.display };
+            }, (error) => ({ type: 'display_failed', error: error.message }));
+            break;
+        case 'spawn_steam':
+            this.guard(attempt, 'steam_spawn_failed', () => this.spawnSteam(effect.display, attempt));
+            break;
+        case 'spawn_game':
+            this.guard(attempt, 'game_spawn_failed', () => this.spawnGame(effect.steamid32, attempt));
+            break;
+        case 'kill':
+            this.kill(effect.process, effect.signal);
+            break;
+        case 'release':
+            this.chain = this.chain.then(() => this.release()).catch((error) => this.logger.error(`release failed: ${error.message}`));
+            break;
+        case 'set_timer':
+            this.setTimer(effect.name, effect.ms, attempt);
+            break;
+        case 'clear_timers':
+            this.clearTimers();
+            break;
+        default:
+            this.logger.warn(`unknown effect ${effect.type}`);
+        }
+    }
+
+    guard(attempt, failure, work) {
+        try {
+            work();
+        } catch (error) {
+            this.logger.error(`${failure}: ${error.message}`);
+            this.dispatch({ type: failure, error: error.message, attempt });
+        }
+    }
+
+    setTimer(name, ms, attempt) {
+        clearTimeout(this.timers.get(name));
+        this.timers.set(name, setTimeout(() => {
+            this.timers.delete(name);
+            this.dispatch({ type: 'timer', name, attempt });
+        }, ms));
+    }
+
+    clearTimers() {
+        for (const timer of this.timers.values())
+            clearTimeout(timer);
+        this.timers.clear();
+    }
+
+    async prepare() {
+        if (this.mode !== 'dry' && !this.config.bots.real_launch)
+            throw new Error('real launches are disabled (bots.real_launch is false until the supervised phase 4 run)');
+        const accounts = readAccounts(this.config.paths.accounts_file);
+        const account = accountForBot(accounts, this.botId);
+        if (!account)
+            throw new Error(`no account for ${this.name} in ${this.config.paths.accounts_file} (${accounts.length} accounts)`);
+        this.account = account;
+        if (this.config.steam.seed_mode === 'overlay')
+            await this.rootctl.overlayMount(this.name);
+        const log = (level, message) => this.logger[level](message);
+        try {
+            this.home = this.prepareHome(this.config, this.botId, { log });
+        } catch (error) {
+            if (!['EACCES', 'EPERM'].includes(error.code))
+                throw error;
+            this.logger.warn(`bot home not writable (${error.message}); asking the root helper to chown it`);
+            await this.rootctl.chownHome(this.name);
+            this.home = this.prepareHome(this.config, this.botId, { log });
+        }
+        if (!this.home.steamReady)
+            throw new Error(this.home.steamReason || 'bot Steam root is not ready');
+        if (this.config.network.isolate)
+            await this.rootctl.netnsUp(this.botId, this.config.network.uplink);
+        this.logger.info(`prepared ${this.home.home}`, { account: account.login, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
+        return { type: 'prepared' };
+    }
+
+    spawnLogged(kind, command, env, onLine) {
+        const raw = this.raw[kind];
+        raw.mark(`${this.name} ${kind} spawn attempt=${this.state.attempt} argv0=${command.argv[0]}`);
+        const child = spawn(command.argv[0], command.argv.slice(1), { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+        const splitter = lineSplitter((line) => onLine(line));
+        for (const stream of [child.stdout, child.stderr]) {
+            stream.on('data', (chunk) => {
+                raw.write(chunk);
+                splitter.push(chunk);
+            });
+        }
+        return { child, splitter };
+    }
+
+    baseEnv() {
+        return { PATH: process.env.PATH, HOME: this.jailHome(), ...this.extraEnv };
+    }
+
+    spawnSteam(display, attempt) {
+        const steamPreload = steamPreloadValue({
+            txtmodeEnabled: this.config.steam.txtmode.enabled,
+            shimCandidates: txtmodeLibraryCandidates(this.config.steam, this.config.paths.cathook_root),
+            extraPreload: this.config.steam.extra_preload
+        });
+        const spec = steamSessionSpec(this.config, {
+            botId: this.botId, jailName: this.name, botHome: this.home.home, jailHome: this.jailHome(),
+            display, xauthority: '', steamPreload, account: this.account
+        });
+        const command = steamSessionCommand(spec);
+        assertNoSecretInArgv(command.argv, this.account.password());
+        this.logger.debug('steam argv', { argv: command.argv });
+        const progress = createSteamProgress();
+        const onLine = (line) => {
+            const result = progress.observe(line);
+            if (result)
+                this.dispatch({ type: result.kind, steamid32: result.steamid32, reason: result.reason, attempt });
+        };
+        const { child, splitter } = this.spawnLogged('steam', command, { ...this.baseEnv(), ...command.env }, onLine);
+        this.children.steam = child;
+        const logs = path.join(this.home.steamRoot, 'logs');
+        this.tailer = tailFiles(STEAM_LOG_FILES.map((name) => path.join(logs, name)), onLine, { intervalMs: 250 });
+        child.on('error', (error) => this.logger.error(`Steam spawn error: ${error.message}`));
+        child.on('exit', (code, signal) => {
+            splitter.flush();
+            this.tailer?.stop();
+            this.tailer = null;
+            if (this.children.steam === child)
+                this.children.steam = null;
+            this.logger.info(`Steam session exited`, { pid: child.pid, code, signal });
+            this.dispatch({ type: 'steam_exited', code, signal, attempt });
+        });
+        this.logger.info(`spawned Steam session`, { pid: child.pid, display, netns: spec.netns });
+        this.dispatch({ type: 'steam_spawned', pid: child.pid, attempt });
+    }
+
+    spawnGame(steamid32, attempt) {
+        const library = resolveCathookLibrary(this.config);
+        if (!library)
+            throw new Error(`cathook library not found; tried ${cathookLibraryCandidates(this.config).join(', ')}`);
+        const jailHome = this.jailHome();
+        const launch = gameLaunchPath(this.config, { botHome: this.home.home, jailHome, overlayReady: this.home.overlayReady });
+        if (!fs.existsSync(path.join(launch.host, 'tf_linux64')))
+            throw new Error(`no tf_linux64 in ${launch.host}`);
+        const staged = stagePreload({ source: library, home: this.home.home });
+        this.stagedPreload = staged.path;
+        const script = tf2Script(this.config, {
+            botId: this.botId,
+            name: this.name,
+            gamePath: launch.jail,
+            runtimeScript: this.home.runtimeScript ? jailPath(this.home.runtimeScript, this.home.home, jailHome) : null,
+            steamid32: steamid32 ?? '',
+            preload: tf2Preload(jailPath(staged.path, this.home.home, jailHome), this.config.steam.extra_preload),
+            display: this.display,
+            xauthority: '',
+            lavapipePresent: fs.existsSync(this.config.game.lavapipe_icd)
+        });
+        const command = gameJoinCommand({ firejail: this.config.jail.firejail, jailName: this.name, script });
+        assertNoSecretInArgv(command.argv, this.account.password());
+        this.logger.debug('game argv', { argv: command.argv, library, staged: staged.path, swept: staged.swept });
+        let fatal = null;
+        const { child, splitter } = this.spawnLogged('game', command, this.baseEnv(), (line) => {
+            if (!fatal && GAME_STARTUP_FATAL_PATTERNS.some((pattern) => line.includes(pattern)))
+                fatal = line;
+        });
+        this.children.game = child;
+        const readyMs = this.config.game.start_timeout_seconds * 1000;
+        const probe = setTimeout(() => {
+            if (this.children.game === child && this.state.attempt === attempt)
+                this.dispatch({ type: 'game_ready', source: `TF2 alive for ${readyMs / 1000}s (process probe; IPC readiness arrives in phase 4)`, attempt });
+        }, readyMs);
+        child.on('error', (error) => this.logger.error(`TF2 spawn error: ${error.message}`));
+        child.on('exit', (code, signal) => {
+            clearTimeout(probe);
+            splitter.flush();
+            if (this.children.game === child)
+                this.children.game = null;
+            this.logger.info(`TF2 exited`, { pid: child.pid, code, signal, fatal });
+            this.dispatch({ type: 'game_exited', code, signal, attempt });
+        });
+        this.logger.info(`spawned TF2`, { pid: child.pid, library, preload: staged.path, game_path: launch.host });
+        this.dispatch({ type: 'game_spawned', pid: child.pid, attempt });
+    }
+
+    kill(processName, signal) {
+        const child = this.children[processName];
+        if (!child?.pid)
+            return;
+        try {
+            process.kill(-child.pid, signal);
+            this.logger.info(`sent ${signal} to ${processName} process group ${child.pid}`);
+        } catch (error) {
+            if (error.code !== 'ESRCH')
+                this.logger.error(`kill ${processName} failed: ${error.message}`);
+        }
+    }
+
+    async release() {
+        this.tailer?.stop();
+        this.tailer = null;
+        if (this.stagedPreload) {
+            fs.rmSync(this.stagedPreload, { force: true });
+            this.stagedPreload = null;
+        }
+        await this.displays.release(this.botId);
+        this.display = null;
+        if (this.config.network.isolate && this.home)
+            await this.rootctl.netnsDown(this.botId, this.config.network.uplink);
+        if (this.config.steam.seed_mode === 'overlay' && this.home)
+            await this.rootctl.overlayUmount(this.name);
+        this.logger.debug('released display, network and staged preload');
+    }
+
+    close() {
+        this.clearTimers();
+        this.raw.steam.close();
+        this.raw.game.close();
+        this.logger.close();
+    }
+}

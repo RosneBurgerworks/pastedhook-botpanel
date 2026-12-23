@@ -1,0 +1,33 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+
+const env = process.env;
+const args = process.argv.slice(2);
+const after = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : '');
+const say = (line) => process.stdout.write(`${line}\n`);
+const preload = env.CATPANEL_FAKE_PRELOAD || '';
+const staged = preload.split(':')[0];
+const hardwareEnv = ['CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE', 'CAT_STEAM_TXTMODE_HARDWARE_SEED'].some((name) => name in env);
+
+say('Setting breakpad minidump AppID = 440');
+say(`fake tf_linux64: cwd=${process.cwd()} bot=${env.CAT_BOT_NAME} id=${env.CAT_BOT_ID} steamid32=${env.CAT_STEAMID32} display=${env.DISPLAY}`);
+say(`fake tf_linux64: staged preload ${staged || '<none>'} exists=${staged && fs.existsSync(staged) ? 'yes' : 'no'}, hardware env ${hardwareEnv ? 'PRESENT' : 'absent'}`);
+say(`fake tf_linux64: -game ${after('-game')} -port ${after('-port')} +clientport ${after('+clientport')} +fps_max ${after('+fps_max') || 'uncapped'}`);
+if (env.CATPANEL_FAKE_GAME_FATAL === '1') {
+    say('AppFramework : Unable to load module engine.so!');
+    process.exit(1);
+}
+const crashMs = Number.parseInt(env.CATPANEL_FAKE_GAME_CRASH_AFTER_MS || '0', 10);
+if (crashMs > 0) {
+    setTimeout(() => {
+        say('fake tf_linux64: simulated crash');
+        process.exit(139);
+    }, crashMs);
+}
+setInterval(() => {}, 60000);
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(signal, () => {
+        say(`fake tf_linux64: shutting down on ${signal}`);
+        process.exit(0);
+    });
+}
