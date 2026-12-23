@@ -59,6 +59,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
     writeFile(path.join(dirs.cathook, 'bin/libcathooktextmode.so'), 'fake cathook library for catpanel dry runs; the fake firejail renames LD_PRELOAD so it is never loaded\n');
     const accounts = Array.from({ length: Math.max(...botIds) }, (_, index) => `dryrun_bot${index + 1}:${dryRunPassword(index + 1)}`);
     writeFile(path.join(fake, 'accounts.txt'), `# made-up accounts for catpanel dry runs\n${accounts.join('\n')}\n`, 0o600);
+    writeFile(path.join(fake, 'shm/cathook_followbot_server'), 'fake IPC segment for catpanel dry runs\n');
     const socketDir = path.join(dirs.x11, '.X11-unix');
     fs.mkdirSync(socketDir, { recursive: true });
     fs.mkdirSync(dirs.jails, { recursive: true });
@@ -70,7 +71,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },
         steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
         game: { tf2_path: dirs.tf2, start_timeout_seconds: 2 },
-        ipc: { timeout_seconds: 30 },
+        ipc: { timeout_seconds: 30, segment: path.join(fake, 'shm/cathook_followbot_server') },
         restart: { delays_seconds: [1, 2, 4] },
         log: { debug: true }
     }, overrides);

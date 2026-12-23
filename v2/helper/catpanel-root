@@ -10,6 +10,8 @@ SHARED_STEAM=/opt/catbot-shared-steam
 INSTANCES_DIR=
 CONF=/etc/catpanel/root.conf
 PRIVATE_STEAM_DIRS="appcache config logs steamapps steamapps_old userdata"
+RUN_DIR=/run/catpanel
+JAIL_SHM_SCRIPT='set -eu; [ -d /dev/shm ]; [ ! -L /dev/shm ]; mountpoint -q /run/catpanel/shm; if [ "$(stat -c %d:%i /dev/shm)" = "$(stat -c %d:%i /run/catpanel/shm)" ]; then exit 0; fi; mount --bind /run/catpanel/shm /dev/shm'
 
 DRY_RUN=0
 if [ "${1:-}" = "--dry-run" ]; then
@@ -18,7 +20,7 @@ if [ "${1:-}" = "--dry-run" ]; then
 fi
 
 usage() {
-    echo "usage: catpanel-root [--dry-run] netns-up <id> [uplink] | netns-down <id> [uplink] | overlay-mount b<N> | overlay-umount b<N> | chown-home b<N>" >&2
+    echo "usage: catpanel-root [--dry-run] netns-up <id> [uplink] | netns-down <id> [uplink] | overlay-mount b<N> | overlay-umount b<N> | chown-home b<N> | ipc-inject b<N>" >&2
     exit 2
 }
 
@@ -183,6 +185,22 @@ chown_home() {
     run chown -R --no-dereference "$CALLER_UID:$CALLER_GID" -- "$home"
 }
 
+ipc_export() {
+    [ -d /dev/shm ] && [ ! -L /dev/shm ] || fail "/dev/shm is not a directory"
+    run install -d -o root -g root -m 0755 "$RUN_DIR" "$RUN_DIR/shm"
+    if [ "$DRY_RUN" = 0 ]; then
+        [ ! -L "$RUN_DIR" ] && [ "$(stat -c %u "$RUN_DIR")" = 0 ] || fail "$RUN_DIR must be a root-owned directory"
+    fi
+    if ! probe mountpoint -q "$RUN_DIR/shm"; then
+        run mount --bind /dev/shm "$RUN_DIR/shm"
+    fi
+}
+
+ipc_inject() {
+    ipc_export
+    run firejail --quiet "--join-filesystem=$1" -- /bin/sh -c "$JAIL_SHM_SCRIPT"
+}
+
 [ $# -ge 2 ] || usage
 verb=$1
 shift
@@ -196,6 +214,11 @@ case "$verb" in
         up=$(uplink "${2:-}")
         [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = 0 ] || die "must run as root"
         if [ "$verb" = netns-up ]; then netns_up "$id" "$up"; else netns_down "$id" "$up"; fi ;;
+    ipc-inject)
+        [ $# -eq 1 ] || usage
+        bot=$(bot_name "$1")
+        [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = 0 ] || die "must run as root"
+        ipc_inject "$bot" ;;
     overlay-mount|overlay-umount|chown-home)
         [ $# -eq 1 ] || usage
         bot=$(bot_name "$1")

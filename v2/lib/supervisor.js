@@ -183,6 +183,8 @@ export function step(state, event, policy) {
         return ACTIVE.has(state.name) ? terminal(state, at, policy, 'account_disabled', 'Steam account disabled (E43); not retrying') : unchanged(state);
     case 'steam_fatal':
         return ACTIVE.has(state.name) ? fail(state, at, policy, `Steam fatal: ${event.reason}`) : unchanged(state);
+    case 'ipc_failed':
+        return ACTIVE.has(state.name) ? fail(state, at, policy, `IPC inject failed: ${event.error}`) : unchanged(state);
     case 'x_client_cap':
         return ACTIVE.has(state.name) ? fail(state, at, policy, 'X server client limit reached') : unchanged(state);
     case 'game_spawn_failed':

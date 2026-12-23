@@ -144,3 +144,35 @@ test('an unwritable bot home is handed to chown-home once and preparation is ret
     await bots.close();
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
+
+test('jail.private_dev: ipc-inject runs through the root helper after the Steam jail exists, before TF2 starts', async () => {
+    const baseDir = tmp();
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1], overrides: { jail: { private_dev: true } } });
+    const config = validateConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } });
+    const bots = createBotSystem({ config, mode: 'dry', extraEnv: environment.env });
+    const bot = bots.runner(1);
+    bot.start('private dev test');
+    await bot.waitFor('running', 30000);
+    bot.stop();
+    await bot.waitFor('idle', 30000);
+    await bot.chain;
+    assert.deepEqual(bots.rootctl.calls.map((argv) => argv.slice(3).join(' ')), ['netns-up 1', 'ipc-inject b1', 'netns-down 1']);
+    const argv = JSON.parse(fs.readFileSync(path.join(environment.dirs.jails, 'jails/b1/argv.json'), 'utf8'));
+    assert.ok(argv.includes('--private-dev') && !argv.includes('--read-write=/dev/shm'));
+    await bots.close();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+});
+
+test('a missing IPC segment keeps the bot from starting Steam, as in bot.js', async () => {
+    const baseDir = tmp();
+    const bots = system(baseDir);
+    fs.rmSync(bots.config.ipc.segment);
+    const bot = bots.runner(1);
+    bot.start('no ipc');
+    await bot.waitFor('backoff', 10000);
+    assert.match(bot.state.reason, /IPC segment .* is missing; start catbot-ipc-server first/);
+    assert.equal(bot.raw.steam.file && fs.existsSync(bot.raw.steam.file) ? fs.readFileSync(bot.raw.steam.file, 'utf8').includes('steam spawn') : false, false, 'Steam never spawned');
+    bot.stop();
+    await bots.close();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+});

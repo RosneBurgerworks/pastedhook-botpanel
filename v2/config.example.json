@@ -129,6 +129,7 @@
     "library": null
   },
   "ipc": {
+    "segment": "/dev/shm/cathook_followbot_server",
     "timeout_seconds": 300,
     "stale_seconds": 45,
     "identity_timeout_seconds": 60,

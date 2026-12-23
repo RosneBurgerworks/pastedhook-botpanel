@@ -146,6 +146,7 @@ test('Steam startup timeout, Steam fatal, X client cap and Steam exit before TF2
         [{ type: 'timer', name: 'steam_startup' }, /Steam not ready after 900s/],
         [{ type: 'steam_fatal', reason: 'LD_LIBRARY_PATH: unbound variable' }, /Steam fatal: LD_LIBRARY_PATH/],
         [{ type: 'x_client_cap' }, /X server client limit/],
+        [{ type: 'ipc_failed', error: 'cannot find sandbox b1' }, /IPC inject failed: cannot find sandbox b1/],
         [{ type: 'steam_exited', code: 1, signal: null }, /Steam exited \(code=1/]
     ];
     for (const [event, reason] of cases) {

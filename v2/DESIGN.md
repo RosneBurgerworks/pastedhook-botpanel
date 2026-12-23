@@ -70,9 +70,10 @@ v2/
 
 ### 4.2 Privileged helper
 `helper/catpanel-root` is a small script invoked through a single sudoers rule (installed by `catpanel setup`) and accepts only fixed verbs with validated arguments:
-- `netns-up <id>` / `netns-down <id>` (veth, NAT, ip_forward) — only when `network.isolate` is enabled;
+- `netns-up <id> [uplink]` / `netns-down <id> [uplink]` (veth, NAT, ip_forward) — only when `network.isolate` is enabled;
 - `overlay-mount <bot>` / `overlay-umount <bot>`;
-- `chown-home <bot>`.
+- `chown-home <bot>`;
+- `ipc-inject <bot>` — only when `jail.private_dev` is enabled: binds the host `/dev/shm` onto root-owned `/run/catpanel/shm` and, inside the jail's mount namespace, over the jail's private `/dev/shm`, so cathook finds the IPC segment. Measured 2026-12-23 on firejail 0.9.82.2: a jail with `--read-write=/dev/shm` (the default) already shares the host `/dev/shm`, so no root step is needed there. No path is ever chmodded, and nothing is mounted onto a path a user can replace (`bot.js` mounted onto a file under the user-owned `/opt/cathook`).
 Nothing else in v2 runs as root.
 
 ### 4.3 Credentials

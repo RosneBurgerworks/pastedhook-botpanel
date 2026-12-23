@@ -197,6 +197,8 @@ export class BotRunner extends EventEmitter {
         }
         if (!this.home.steamReady)
             throw new Error(this.home.steamReason || 'bot Steam root is not ready');
+        if (!fs.existsSync(this.config.ipc.segment))
+            throw new Error(`IPC segment ${this.config.ipc.segment} is missing; start catbot-ipc-server first`);
         if (this.config.network.isolate)
             await this.rootctl.netnsUp(this.botId, this.config.network.uplink);
         this.logger.info(`prepared ${this.home.home}`, { account: account.login, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
@@ -255,10 +257,36 @@ export class BotRunner extends EventEmitter {
             this.dispatch({ type: 'steam_exited', code, signal, attempt });
         });
         this.logger.info(`spawned Steam session`, { pid: child.pid, display, netns: spec.netns });
+        this.ipcInjected = this.config.jail.private_dev ? null : attempt;
         this.dispatch({ type: 'steam_spawned', pid: child.pid, attempt });
+        if (this.config.jail.private_dev)
+            this.injectIpc(attempt);
+    }
+
+    async injectIpc(attempt, { timeoutMs = 15000, intervalMs = 250 } = {}) {
+        const deadline = Date.now() + timeoutMs;
+        const current = () => this.state.attempt === attempt && ['steam_starting', 'steam_ready', 'game_starting'].includes(this.state.name);
+        let lastError = null;
+        while (current() && Date.now() < deadline) {
+            try {
+                await this.rootctl.ipcInject(this.name);
+                if (current()) {
+                    this.ipcInjected = attempt;
+                    this.logger.info(`IPC segment visible in jail ${this.name}`);
+                }
+                return;
+            } catch (error) {
+                lastError = error;
+                await new Promise((resolve) => setTimeout(resolve, intervalMs));
+            }
+        }
+        if (current())
+            this.dispatch({ type: 'ipc_failed', error: lastError ? lastError.message : 'timed out', attempt });
     }
 
     spawnGame(steamid32, attempt) {
+        if (this.ipcInjected !== attempt)
+            throw new Error(`IPC segment is not in jail ${this.name} yet (ipc-inject has not succeeded)`);
         const library = resolveCathookLibrary(this.config);
         if (!library)
             throw new Error(`cathook library not found; tried ${cathookLibraryCandidates(this.config).join(', ')}`);

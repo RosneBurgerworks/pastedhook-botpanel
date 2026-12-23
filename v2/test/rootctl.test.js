@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -111,4 +112,50 @@ test('helper refuses to act when not root and not in --dry-run', { skip: isRoot 
     const chown = runHelper('chown-home', 'b1');
     assert.equal(chown.code, 2);
     assert.match(chown.stderr, /must be run through sudo/);
+});
+
+test('ipc-inject: validated bot name, host /dev/shm exported to root-owned /run/catpanel/shm, then bound into the jail', async () => {
+    const options = { sudo: 'sudo', helper: '/usr/local/libexec/catpanel-root' };
+    assert.deepEqual(helperCommand(options, 'ipc-inject', ['b4']), ['sudo', '-n', '/usr/local/libexec/catpanel-root', 'ipc-inject', 'b4']);
+    assert.throws(() => helperCommand(options, 'ipc-inject', ['4']), /invalid bot name/);
+    const ctl = new RootCtl({ helper: options.helper, mode: 'record' });
+    await ctl.ipcInject('b4');
+    assert.deepEqual(ctl.calls[0].slice(3), ['ipc-inject', 'b4']);
+    const result = runHelper('--dry-run', 'ipc-inject', 'b4');
+    assert.equal(result.code, 0, result.stderr);
+    const lines = result.stdout.trim().split('\n').map((line) => line.trim());
+    assert.deepEqual(lines.slice(0, 2), ['install -d -o root -g root -m 0755 /run/catpanel /run/catpanel/shm', 'mount --bind /dev/shm /run/catpanel/shm']);
+    assert.match(lines[2], /^firejail --quiet --join-filesystem=b4 -- \/bin\/sh -c /);
+    assert.ok(!result.stdout.includes('chmod'), 'nothing is chmodded');
+    for (const bad of ['b0', 'b1;id', '../b1'])
+        assert.equal(runHelper('--dry-run', 'ipc-inject', bad).code, 2, bad);
+    assert.equal(runHelper('--dry-run', 'ipc-inject', 'b1', 'b2').code, 2);
+});
+
+test('the in-jail script binds the host /dev/shm only when the jail has its own, and stops when the export is missing', () => {
+    const source = fs.readFileSync(helper, 'utf8');
+    const script = /^JAIL_SHM_SCRIPT='([^']*)'$/m.exec(source)[1];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-jailscript-'));
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    const fake = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> "$LOG"\n${body}\n`, { mode: 0o755 });
+    fake('mountpoint', 'exit "${MOUNTPOINT_EXIT:-0}"');
+    fake('stat', 'case "$3" in /dev/shm) echo "$JAIL_SHM";; *) echo "$EXPORT_SHM";; esac');
+    fake('mount', 'exit 0');
+    const run = (env) => {
+        const log = path.join(dir, `log-${Math.random()}`);
+        fs.writeFileSync(log, '');
+        const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, LOG: log, ...env } });
+        return { code: result.status, calls: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
+    };
+    const privateShm = run({ JAIL_SHM: '30:1', EXPORT_SHM: '24:1' });
+    assert.equal(privateShm.code, 0);
+    assert.equal(privateShm.calls.at(-1), 'mount --bind /run/catpanel/shm /dev/shm');
+    const shared = run({ JAIL_SHM: '24:1', EXPORT_SHM: '24:1' });
+    assert.equal(shared.code, 0);
+    assert.ok(!shared.calls.some((call) => call.startsWith('mount ')), 'already the host /dev/shm: nothing mounted');
+    const noExport = run({ MOUNTPOINT_EXIT: '1', JAIL_SHM: '30:1', EXPORT_SHM: '24:1' });
+    assert.notEqual(noExport.code, 0);
+    assert.deepEqual(noExport.calls, ['mountpoint -q /run/catpanel/shm']);
+    fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -63,7 +63,7 @@ export const SCHEMA = [
     opt('root_helper.path', 'path', '/usr/local/libexec/catpanel-root', 'Root-owned copy of helper/catpanel-root that the sudoers rule allows (installed by setup, phase 6). sudo never runs the repository copy: the daemon refuses a helper that is not root-owned or is writable by others.'),
     opt('root_helper.sudo', 'string', 'sudo', 'sudo executable; the helper is called as sudo -n <path> <verb> <args>.'),
     opt('jail.firejail', 'string', 'firejail', 'firejail executable.'),
-    opt('jail.private_dev', 'boolean', false, 'Give the Steam session --private-dev instead of --read-write=/dev/shm.'),
+    opt('jail.private_dev', 'boolean', false, 'Give the Steam session --private-dev instead of --read-write=/dev/shm. A private /dev hides the host /dev/shm, so the root helper verb ipc-inject then binds the host /dev/shm into the jail; without it the jail already shares the host /dev/shm and no root step is needed.'),
     opt('jail.read_write', 'string[]', ['/opt/cathook', '/opt/catbot-shared-steam', '/opt/steamapps'], 'Paths the session jail may write (--read-write=).'),
 
     opt('steam.launcher', 'string', '~/.steam/steam/steam.sh', 'Steam launcher as seen inside the jail; ~ is paths.user_home.'),
@@ -114,6 +114,7 @@ export const SCHEMA = [
     opt('game.attach_delay_seconds', 'integer', 0, 'CATHOOK_ATTACH_DELAY_SECONDS for TF2.', { min: 0, max: 3600 }),
     opt('game.library', 'path', null, 'cathook library staged as the TF2 preload. Default: first existing of <cathook_root>/bin/libcathooktextmode.so, libcathook-textmode.so (textmode) or libcathook.so.', { nullable: true }),
 
+    opt('ipc.segment', 'path', '/dev/shm/cathook_followbot_server', 'Shared-memory segment of catbot-ipc-server. A bot is not started while it is missing, as in bot.js.'),
     opt('ipc.timeout_seconds', 'integer', 300, 'Time for a launched TF2 to show up as an IPC peer before the bot is restarted.', { min: 1, max: 86400 }),
     opt('ipc.stale_seconds', 'integer', 45, 'IPC heartbeat age that counts as stale (phase 4).', { min: 1, max: 86400 }),
     opt('ipc.identity_timeout_seconds', 'integer', 60, 'Restart when the IPC peer has no identity this long (phase 4).', { min: 0, max: 86400 }),

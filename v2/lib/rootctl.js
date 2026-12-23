@@ -32,7 +32,8 @@ export const VERBS = Object.freeze({
     'netns-down': ([id, uplink]) => [String(validateBotId(id)), ...(validateUplink(uplink) ? [uplink] : [])],
     'overlay-mount': ([bot]) => [validateBotName(bot)],
     'overlay-umount': ([bot]) => [validateBotName(bot)],
-    'chown-home': ([bot]) => [validateBotName(bot)]
+    'chown-home': ([bot]) => [validateBotName(bot)],
+    'ipc-inject': ([bot]) => [validateBotName(bot)]
 });
 
 export function helperCommand({ sudo, helper }, verb, args) {
@@ -114,5 +115,9 @@ export class RootCtl {
 
     chownHome(bot) {
         return this.invoke('chown-home', bot);
+    }
+
+    ipcInject(bot) {
+        return this.invoke('ipc-inject', bot);
     }
 }
