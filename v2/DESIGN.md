@@ -45,7 +45,7 @@ Bot lifecycle today (`bot.js`):
 
 ```
 v2/
-  bin/catpanel            CLI: setup | start | stop | status | restart <bot> | logs <bot> | auth | ipc | crash <bot>
+  bin/catpanel            CLI: setup | preflight | start | stop | status | restart <bot> | logs <bot> | auth | ipc | crash <bot>
   lib/config.js           one schema with defaults, validation, documentation for every option
   lib/accounts.js         account file reader; secrets never logged or put in argv
   lib/supervisor.js       bot state machine and restart policy (pure, event driven, unit tested)
@@ -60,6 +60,9 @@ v2/
   lib/metrics.js          per-bot RSS, threads, CPU from /proc
   lib/web.js              router, REST API, auth checks, security headers, static UI
   lib/rootctl.js          client for the privileged helper
+  lib/network.js          uplink choice: the VPN rule (network.require_vpn) or the default route
+  lib/preflight.js        read-only checks before a real start (catpanel preflight, catpanel start, catpanel setup)
+  lib/setup.js            catpanel setup: config answers, sudoers rule, catpanel-ipcd build
   helper/catpanel-root    the only code that runs as root (see 4.2)
   ipc/                    catpanel-ipcd, the IPC manager (C++20, libc only) and its layout header
   web/                    UI (plain ES modules, no bundler) (4.8)
@@ -75,9 +78,10 @@ v2/
 
 ### 4.2 Privileged helper
 `helper/catpanel-root` is a small script invoked through a single sudoers rule (installed by `catpanel setup`) and accepts only fixed verbs with validated arguments:
-- `netns-up <id> [uplink]` / `netns-down <id> [uplink]` (veth, NAT, ip_forward) — only when `network.isolate` is enabled;
+- `netns-up <id> [uplink]` / `netns-down <id> [uplink]` (veth, NAT, ip_forward) — only when `network.isolate` is enabled. Since phase 7 prep the daemon chooses the uplink itself (`lib/network.js`) and passes it to both verbs, so teardown always uses the interface setup used: with `network.require_vpn`, `network.uplink` or the first up `nordlynx`, `nordtun`, `tun*` or `wg*` interface, plus `Status: Connected` from `nordvpn status` when that CLI exists (the old `start` check, which required the CLI); without it, `network.uplink` or the default-route interface of the main table, and every start logs that the bots go out with the host's own IP address;
 - `overlay-mount <bot>` / `overlay-umount <bot>`;
 - `chown-home <bot>`;
+- `steamapps-mount`, no arguments (phase 7 prep): binds the sudo caller's steamapps onto root-owned `/opt/steamapps` with `nosuid,nodev`, unless that is already a mountpoint. The source is `STEAMAPPS_SOURCE` from `/etc/catpanel/root.conf` or the caller's `~/.steam/steam/steamapps`; it must resolve inside the caller's home and be a directory the caller owns, and it must keep its device and inode across the mount, otherwise the mount is undone. `prepare` calls it only when `game.tf2_path` has no `tf_linux64` and `steam.steamapps_mount` is on. The old `bot.js` did the same bind as root on every prepare;
 - `ipc-inject <bot>` — only when `jail.private_dev` is enabled: binds the host `/dev/shm` onto root-owned `/run/catpanel/shm` and, inside the jail's mount namespace, over the jail's private `/dev/shm`, so cathook finds the IPC segment. Measured 2026-12-23 on firejail 0.9.82.2: a jail with `--read-write=/dev/shm` (the default) already shares the host `/dev/shm`, so no root step is needed there. No path is ever chmodded, and nothing is mounted onto a path a user can replace (`bot.js` mounted onto a file under the user-owned `/opt/cathook`).
 Nothing else in v2 runs as root.
 
@@ -159,9 +163,9 @@ Phases 4–6 were added on 2026-12-24, when the scope grew to replace the UI, au
 4. Auth (4.6): `lib/auth.js`, `lib/web.js` (router, headers, Host and Origin checks), `catpanel auth set-password | status | logout-all`. Tests: hashing, sessions (idle, absolute, persistence), CSRF, Host check, rate limit, bearer path, no secret in any log. *(done)*
 5. IPC server (4.7): `catpanel-ipcd`, `lib/ipc.js`, peer matching, supervisor IPC events, `catpanel ipc ...`, autoexec segment name. Tests run against a client built from cathook's real SimpleIPC header when it is present (short and long commands, targeting, ring wrap, slot reuse after a long command, sweep, adoption, stuck lock), always on throwaway segment names, never `cathook_followbot_server`. *(done)*
 6. Web UI (4.8) on top of 4 and 5; dry run shown in the UI. *(done)*
-7. Steam start and log watcher on the real client, game start, preload staging, IPC with real cathook, restart policy. First real run: one bot, user present.
+7. Steam start and log watcher on the real client, game start, preload staging, IPC with real cathook, restart policy. First real run: one bot, user present (plan in `PHASE7.md`). Prep done 2026-12-24: `catpanel preflight`, `network.require_vpn`, the `steamapps-mount` verb and, pulled forward from phase 9 because the user asked for fewer manual steps, a first `catpanel setup` plus checks before every real `catpanel start`.
 8. Crash bundles, metrics.
-9. `catpanel setup` (one-time, replaces the install half of `start`), `catpanel update`; cut-over notes; old scripts stay until the user removes them.
+9. `catpanel update`; the rest of `catpanel setup` (it exists since phase 7 prep: config answers, accounts file mode, `catpanel-ipcd` build, browser password, root helper and sudoers rule through sudo, `~/.local/bin/catpanel`; still missing: `/etc/catpanel/root.conf` for a steamapps outside `~/.steam/steam`, the shared Steam seed, cathook install, the system packages the old `start` installs); cut-over notes; old scripts stay until the user removes them.
 
 ## 6. Open questions for the user
 - Keep Node (default) or another stack?

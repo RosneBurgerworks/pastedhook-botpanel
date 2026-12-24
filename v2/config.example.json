@@ -66,7 +66,10 @@
       "1.1.1.1",
       "8.8.8.8"
     ],
-    "require_vpn": true
+    "require_vpn": true,
+    "nordvpn": "nordvpn",
+    "sysfs_dir": "/sys/class/net",
+    "route_file": "/proc/net/route"
   },
   "root_helper": {
     "path": "/usr/local/libexec/catpanel-root",
@@ -86,6 +89,7 @@
     "shared_root": "/opt/catbot-shared-steam",
     "seed_mode": "links",
     "overlay_dir": "/opt/cathook/steam-overlays",
+    "steamapps_mount": true,
     "steamapps_source": null,
     "vgui": true,
     "vgui_target_version": "1689034492",

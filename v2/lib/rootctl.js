@@ -33,7 +33,12 @@ export const VERBS = Object.freeze({
     'overlay-mount': ([bot]) => [validateBotName(bot)],
     'overlay-umount': ([bot]) => [validateBotName(bot)],
     'chown-home': ([bot]) => [validateBotName(bot)],
-    'ipc-inject': ([bot]) => [validateBotName(bot)]
+    'ipc-inject': ([bot]) => [validateBotName(bot)],
+    'steamapps-mount': (args) => {
+        if (args.some((arg) => arg !== undefined))
+            throw new Error('steamapps-mount takes no arguments');
+        return [];
+    }
 });
 
 export function helperCommand({ sudo, helper }, verb, args) {
@@ -119,5 +124,9 @@ export class RootCtl {
 
     ipcInject(bot) {
         return this.invoke('ipc-inject', bot);
+    }
+
+    steamappsMount() {
+        return this.invoke('steamapps-mount');
     }
 }

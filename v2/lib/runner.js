@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Supervisor, policyFromConfig, describeState } from './supervisor.js';
 import { readAccounts, accountForBot } from './accounts.js';
-import { prepareBotHome } from './home.js';
+import { prepareBotHome, tf2InstallReady } from './home.js';
+import { resolveUplink } from './network.js';
 import { steamSessionCommand, gameJoinCommand, jailPath, assertNoSecretInArgv } from './jail.js';
 import { steamSessionSpec, steamPreloadValue, txtmodeLibraryCandidates, createSteamProgress, STEAM_LOG_FILES } from './steam.js';
 import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLibraryCandidates, stagePreload, GAME_STARTUP_FATAL_PATTERNS } from './game.js';
@@ -37,6 +38,7 @@ export class BotRunner extends EventEmitter {
         this.history = [];
         this.home = null;
         this.account = null;
+        this.uplink = null;
         this.stagedPreload = null;
         this.tailer = null;
         this.raw = {
@@ -190,6 +192,8 @@ export class BotRunner extends EventEmitter {
         if (!account)
             throw new Error(`no account for ${this.name} in ${this.config.paths.accounts_file} (${accounts.length} accounts)`);
         this.account = account;
+        const network = await this.resolveNetwork();
+        await this.ensureTf2();
         if (this.config.steam.seed_mode === 'overlay')
             await this.rootctl.overlayMount(this.name);
         const log = (level, message) => this.logger[level](message);
@@ -207,10 +211,40 @@ export class BotRunner extends EventEmitter {
         const ipc = this.ipc ? await this.ipc.waitReady() : { ok: false, error: 'no IPC server configured' };
         if (!ipc.ok)
             throw new Error(`IPC server not ready: ${ipc.error}`);
-        if (this.config.network.isolate)
-            await this.rootctl.netnsUp(this.botId, this.config.network.uplink);
-        this.logger.info(`prepared ${this.home.home}`, { account: account.index, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
+        if (this.config.network.isolate) {
+            if (this.uplink && this.uplink !== network.uplink)
+                await this.rootctl.netnsDown(this.botId, this.uplink);
+            this.uplink = network.uplink;
+            await this.rootctl.netnsUp(this.botId, network.uplink);
+        }
+        this.logger.info(`prepared ${this.home.home}`, { account: account.index, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript), uplink: this.uplink });
         return { type: 'prepared' };
+    }
+
+    async resolveNetwork() {
+        const { isolate, require_vpn: requireVpn } = this.config.network;
+        if (!isolate && !requireVpn)
+            return null;
+        const network = await resolveUplink(this.config.network);
+        if (!network.ok)
+            throw new Error(network.problem);
+        if (network.warning)
+            this.logger.warn(network.warning);
+        else
+            this.logger.info(`VPN interface ${network.uplink} is up${network.nordvpn ? ' and nordvpn status says Connected' : ''}`);
+        return network;
+    }
+
+    async ensureTf2() {
+        const tf2 = this.config.game.tf2_path;
+        if (tf2InstallReady(tf2))
+            return;
+        if (!this.config.steam.steamapps_mount)
+            throw new Error(`no tf_linux64 in ${tf2}: run sudo mount --bind ${this.config.steam.steamapps_source} /opt/steamapps, or turn steam.steamapps_mount on`);
+        this.logger.info(`no tf_linux64 in ${tf2}; asking the root helper to bind the host steamapps onto /opt/steamapps`);
+        await this.rootctl.steamappsMount();
+        if (!tf2InstallReady(tf2))
+            throw new Error(`still no tf_linux64 in ${tf2} after steamapps-mount; check STEAMAPPS_SOURCE in /etc/catpanel/root.conf and game.tf2_path`);
     }
 
     spawnLogged(kind, command, env, onLine) {
@@ -372,8 +406,11 @@ export class BotRunner extends EventEmitter {
         }
         await this.displays.release(this.botId);
         this.display = null;
-        if (this.config.network.isolate && this.home)
-            await this.rootctl.netnsDown(this.botId, this.config.network.uplink);
+        if (this.uplink) {
+            const uplink = this.uplink;
+            this.uplink = null;
+            await this.rootctl.netnsDown(this.botId, uplink);
+        }
         if (this.config.steam.seed_mode === 'overlay' && this.home)
             await this.rootctl.overlayUmount(this.name);
         this.logger.debug('released display, network and staged preload');

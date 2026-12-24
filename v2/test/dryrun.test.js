@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runDryRun, createDryRunEnvironment, EXPECTED_PATH } from '../lib/dryrun.js';
+import { runDryRun, createDryRunEnvironment, EXPECTED_PATH, DRY_RUN_UPLINK } from '../lib/dryrun.js';
 import { mergeConfig, validateConfig } from '../lib/config.js';
 import { createBotSystem } from '../lib/system.js';
 import { pidAlive } from '../lib/display.js';
@@ -116,7 +116,7 @@ test('seed_mode overlay mounts through the root helper, links the bot Steam dir 
     bot.stop();
     await bot.waitFor('idle', 30000);
     await bot.chain;
-    assert.deepEqual(bots.rootctl.calls.map((argv) => argv.slice(3).join(' ')), ['overlay-mount b1', 'netns-up 1', 'netns-down 1', 'overlay-umount b1']);
+    assert.deepEqual(bots.rootctl.calls.map((argv) => argv.slice(3).join(' ')), ['overlay-mount b1', `netns-up 1 ${DRY_RUN_UPLINK}`, `netns-down 1 ${DRY_RUN_UPLINK}`, 'overlay-umount b1']);
     await bots.close();
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
@@ -159,7 +159,7 @@ test('jail.private_dev: ipc-inject runs through the root helper after the Steam 
     bot.stop();
     await bot.waitFor('idle', 30000);
     await bot.chain;
-    assert.deepEqual(bots.rootctl.calls.map((argv) => argv.slice(3).join(' ')), ['netns-up 1', 'ipc-inject b1', 'netns-down 1']);
+    assert.deepEqual(bots.rootctl.calls.map((argv) => argv.slice(3).join(' ')), [`netns-up 1 ${DRY_RUN_UPLINK}`, 'ipc-inject b1', `netns-down 1 ${DRY_RUN_UPLINK}`]);
     const argv = JSON.parse(fs.readFileSync(path.join(environment.dirs.jails, 'jails/b1/argv.json'), 'utf8'));
     assert.ok(argv.includes('--private-dev') && !argv.includes('--read-write=/dev/shm'));
     await bots.close();

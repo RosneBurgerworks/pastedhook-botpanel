@@ -8,6 +8,8 @@ umask 022
 OVERLAY_ROOT=/opt/cathook/steam-overlays
 SHARED_STEAM=/opt/catbot-shared-steam
 INSTANCES_DIR=
+STEAMAPPS_SOURCE=
+STEAMAPPS_TARGET=/opt/steamapps
 CONF=/etc/catpanel/root.conf
 PRIVATE_STEAM_DIRS="appcache config logs steamapps steamapps_old userdata"
 RUN_DIR=/run/catpanel
@@ -20,7 +22,7 @@ if [ "${1:-}" = "--dry-run" ]; then
 fi
 
 usage() {
-    echo "usage: catpanel-root [--dry-run] netns-up <id> [uplink] | netns-down <id> [uplink] | overlay-mount b<N> | overlay-umount b<N> | chown-home b<N> | ipc-inject b<N>" >&2
+    echo "usage: catpanel-root [--dry-run] netns-up <id> [uplink] | netns-down <id> [uplink] | overlay-mount b<N> | overlay-umount b<N> | chown-home b<N> | ipc-inject b<N> | steamapps-mount" >&2
     exit 2
 }
 
@@ -65,7 +67,7 @@ load_conf() {
     while IFS='=' read -r key value || [ -n "$key" ]; do
         case "$key" in
             ''|'#'*) continue ;;
-            OVERLAY_ROOT|SHARED_STEAM|INSTANCES_DIR)
+            OVERLAY_ROOT|SHARED_STEAM|INSTANCES_DIR|STEAMAPPS_SOURCE)
                 valid_path "$value" || die "$CONF: $key must be an absolute path without .."
                 printf -v "$key" '%s' "$value" ;;
             *) die "$CONF: unknown key $key" ;;
@@ -201,7 +203,30 @@ ipc_inject() {
     run firejail --quiet "--join-filesystem=$1" -- /bin/sh -c "$JAIL_SHM_SCRIPT"
 }
 
-[ $# -ge 2 ] || usage
+steamapps_mount() {
+    local source=${STEAMAPPS_SOURCE:-$CALLER_HOME/.steam/steam/steamapps} home resolved identity
+    valid_path "$source" || die "invalid steamapps source $source"
+    home=$(realpath -e "$CALLER_HOME") || fail "cannot resolve the home $CALLER_HOME"
+    [[ "$source" == "$CALLER_HOME"/* || "$source" == "$home"/* ]] || fail "steamapps source $source is not inside $CALLER_HOME"
+    resolved=$(realpath -e "$source") || fail "steamapps source $source does not exist"
+    [[ "$resolved" == "$home"/* ]] || fail "steamapps source $source resolves to $resolved, outside $home"
+    [ -d "$resolved" ] || fail "steamapps source $resolved is not a directory"
+    [ "$(stat -c %u "$resolved")" = "$CALLER_UID" ] || fail "steamapps source $resolved is not owned by uid $CALLER_UID"
+    identity=$(stat -c %d:%i "$resolved")
+    if [ "$DRY_RUN" = 0 ]; then
+        [ -d "$STEAMAPPS_TARGET" ] && [ ! -L "$STEAMAPPS_TARGET" ] && [ "$(stat -c %u "$STEAMAPPS_TARGET")" = 0 ] || fail "$STEAMAPPS_TARGET must be a root-owned directory"
+    fi
+    if probe mountpoint -q "$STEAMAPPS_TARGET"; then
+        return 0
+    fi
+    run mount --bind -o nosuid,nodev "$resolved" "$STEAMAPPS_TARGET"
+    if [ "$DRY_RUN" = 0 ] && [ "$(stat -c %d:%i "$STEAMAPPS_TARGET")" != "$identity" ]; then
+        umount "$STEAMAPPS_TARGET" || umount -l "$STEAMAPPS_TARGET"
+        fail "steamapps source $resolved changed while it was being mounted"
+    fi
+}
+
+[ $# -ge 1 ] || usage
 verb=$1
 shift
 load_conf
@@ -209,7 +234,7 @@ valid_path "$OVERLAY_ROOT" && valid_path "$SHARED_STEAM" || die "invalid built-i
 
 case "$verb" in
     netns-up|netns-down)
-        [ $# -le 2 ] || usage
+        [ $# -ge 1 ] && [ $# -le 2 ] || usage
         id=$(bot_id "$1")
         up=$(uplink "${2:-}")
         [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = 0 ] || die "must run as root"
@@ -219,6 +244,11 @@ case "$verb" in
         bot=$(bot_name "$1")
         [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = 0 ] || die "must run as root"
         ipc_inject "$bot" ;;
+    steamapps-mount)
+        [ $# -eq 0 ] || usage
+        caller_ids
+        [ "$DRY_RUN" = 1 ] || [ "$(id -u)" = 0 ] || die "must run as root"
+        steamapps_mount ;;
     overlay-mount|overlay-umount|chown-home)
         [ $# -eq 1 ] || usage
         bot=$(bot_name "$1")

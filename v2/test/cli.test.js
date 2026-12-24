@@ -182,3 +182,73 @@ test('catpanel ipc status, exec, exec-all and the old console protocol work agai
     assert.equal(fs.existsSync(path.join('/dev/shm', dryRunSegment(dir))), false, 'segment removed on stop');
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+function setupWorld() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-setup-'));
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(home);
+    const accounts = path.join(dir, 'accounts.txt');
+    fs.writeFileSync(accounts, 'made_up_login:made-up-password\n');
+    fs.chmodSync(accounts, 0o644);
+    const sudo = path.join(dir, 'sudo');
+    fs.writeFileSync(sudo, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SUDO_LOG"\nif [ "$1" = visudo ]; then cat "$5" > "$SUDO_LOG.rule"; fi\n', { mode: 0o755 });
+    const configFile = path.join(dir, 'config.json');
+    const helperPath = path.join(dir, 'libexec', 'catpanel-root');
+    fs.writeFileSync(configFile, JSON.stringify({ root_helper: { sudo, path: helperPath }, log: { debug: true } }));
+    const sudoLog = path.join(dir, 'sudo.log');
+    const run = (input, ...args) => {
+        const result = spawnSync(process.execPath, [cli, ...args, '--config', configFile], { encoding: 'utf8', input, env: { PATH: process.env.PATH, HOME: home, SUDO_LOG: sudoLog }, timeout: 60000 });
+        return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+    };
+    return { dir, home, accounts, configFile, helperPath, sudoLog, run };
+}
+
+test('catpanel setup --yes writes the config, makes the accounts file private, sets the password and installs the helper through sudo', () => {
+    const w = setupWorld();
+    const first = w.run('a made-up panel password\n', 'setup', '--yes', '--accounts', w.accounts, '--network', 'no-vpn', '--bots', 'b1,2', '--password-stdin');
+    assert.equal(first.code, 0, first.stderr + first.stdout);
+    const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
+    assert.deepEqual(written.network, { isolate: true, require_vpn: false });
+    assert.deepEqual(written.bots, { autostart: [1, 2], real_launch: true });
+    assert.equal(written.web.port, 7656);
+    assert.equal(written.paths.accounts_file, w.accounts);
+    assert.deepEqual(written.log, { debug: true }, 'keys setup does not manage are kept');
+    assert.equal(fs.statSync(w.accounts).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(w.run('', 'auth', 'status', '--json').stdout).password_set, true);
+    const sudo = fs.readFileSync(w.sudoLog, 'utf8').trim().split('\n');
+    assert.equal(sudo.length, 3);
+    assert.equal(sudo[0], `install -D -o root -g root -m 0755 ${path.resolve(here, '../helper/catpanel-root')} ${w.helperPath}`);
+    assert.match(sudo[1], /^visudo -c -q -f \S+\/catpanel$/);
+    assert.match(sudo[2], /^install -o root -g root -m 0440 \S+\/catpanel \/etc\/sudoers\.d\/catpanel$/);
+    assert.equal(fs.readFileSync(`${w.sudoLog}.rule`, 'utf8'), `${os.userInfo().username} ALL=(root) NOPASSWD: ${w.helperPath}\n`);
+    assert.match(first.stdout, /preflight for b1:[\s\S]*preflight for b2:[\s\S]*FAIL  accounts .*none for b2/);
+    assert.ok(!`${first.stdout}${first.stderr}`.includes('made_up_login') && !`${first.stdout}${first.stderr}`.includes('made-up-password'), 'no login or password printed');
+    const again = w.run('', 'setup', '--yes', '--accounts', w.accounts, '--network', 'no-vpn', '--bots', '1,2', '--no-root');
+    assert.equal(again.code, 0, again.stderr);
+    assert.match(again.stdout, /already has these settings/);
+    assert.match(again.stdout, /browser password: already set/);
+    assert.match(again.stdout, /root helper: skipped\. To do it yourself:/);
+    assert.equal(fs.readFileSync(w.sudoLog, 'utf8').trim().split('\n').length, 3, '--no-root runs no sudo');
+    const noTerminal = w.run('', 'setup', '--accounts', w.accounts);
+    assert.equal(noTerminal.code, 2);
+    assert.match(noTerminal.stderr, /asks its questions on a terminal/);
+    assert.equal(w.run('', 'setup', '--yes', '--network', 'vpnn').code, 2);
+    assert.equal(w.run('', 'setup', '--yes', '--bots', '0').code, 2);
+    fs.rmSync(w.dir, { recursive: true, force: true });
+});
+
+test('a real catpanel start runs preflight first and refuses to start when a check fails', () => {
+    const w = setupWorld();
+    fs.writeFileSync(w.configFile, JSON.stringify({ paths: { state_dir: path.join(w.dir, 'state'), accounts_file: w.accounts }, bots: { real_launch: false, autostart: [1] }, root_helper: { path: w.helperPath } }));
+    const refused = w.run('', 'start');
+    assert.equal(refused.code, 1);
+    assert.match(refused.stdout, /preflight for b1:/);
+    assert.match(refused.stdout, /FAIL  real_launch/);
+    assert.match(refused.stderr, /not started; fix the FAIL lines/);
+    assert.equal(w.run('', 'status').code, 3, 'no daemon was started');
+    const preflight = w.run('', 'preflight', '--bot', 'b1', '--json');
+    assert.equal(preflight.code, 1);
+    assert.equal(JSON.parse(preflight.stdout).checks.find((entry) => entry.check === 'real_launch').status, 'fail');
+    assert.equal(w.run('', 'preflight', '--bot', '0').code, 2);
+    fs.rmSync(w.dir, { recursive: true, force: true });
+});

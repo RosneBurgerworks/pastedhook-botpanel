@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_CONFIG_PATH, ConfigError, loadConfig, readConfigFile, mergeConfig, validateConfig, describeConfigMarkdown, describeLegacy, defaultsObject } from '../lib/config.js';
@@ -13,24 +13,37 @@ import { formatRecord } from '../lib/log.js';
 import { VERSION } from '../lib/version.js';
 import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
 import { legacyQueryResult } from '../lib/ipc.js';
+import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
+import { REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, ensureIpcd, networkMode, parseBots, parsePort, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
+import { checkHelperFile } from '../lib/rootctl.js';
+import { tf2InstallReady } from '../lib/home.js';
+import { readAccounts } from '../lib/accounts.js';
+import { expandHome } from '../lib/paths.js';
 import { createInterface } from 'node:readline';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
 const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
 
-const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-6)
+const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-6, phase 7 prep)
 
 usage: catpanel <command> [options]
 
 commands:
-  start                 start the daemon in the background (--foreground to stay attached)
+  setup                 once, for real runs: asks a few questions, writes the config, makes the accounts file
+                        private, builds catpanel-ipcd, sets the browser password, installs the root helper and its
+                        sudoers rule (sudo asks for your password), links ~/.local/bin/catpanel, then runs preflight
+                        (--yes takes the defaults; --accounts FILE, --network vpn|no-vpn|host, --port N, --bots 1,2,
+                        --password-stdin, --no-root)
+  start                 start the daemon in the background (--foreground to stay attached); a real start first builds
+                        catpanel-ipcd if needed and runs preflight for bots.autostart (--force skips both)
   stop                  stop the daemon and every bot it supervises
   status                show the daemon and bot states (exit 3 when not running)
   restart <bot>         start or restart a bot (b<N> or N)
   terminate <bot>       stop a bot
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
+  preflight             read-only checks before a real start of one bot (--bot N, default 1; exit 1 when one fails)
   config check          validate the configuration file
   config show           print the resolved configuration as JSON
   config docs           print every key and the CAT_* mapping as markdown (CONFIG.md)
@@ -56,7 +69,7 @@ options:
 
 function parseArgs(argv) {
     const options = { positional: [] };
-    const valued = new Set(['--config', '--state-dir', '--hold', '--bot', '-n']);
+    const valued = new Set(['--config', '--state-dir', '--hold', '--bot', '-n', '--accounts', '--network', '--port', '--bots']);
     for (let index = 0; index < argv.length; ++index) {
         const arg = argv[index];
         if (arg === '--') {
@@ -72,7 +85,7 @@ function parseArgs(argv) {
             if (!valued.has(name))
                 throw new UsageError(`unknown option ${name}`);
             options[name.replace(/^-+/, '')] = value;
-        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h'].includes(arg)) {
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin'].includes(arg)) {
             options[arg.replace(/^-+/, '')] = true;
         } else if (arg.startsWith('-')) {
             throw new UsageError(`unknown option ${arg}`);
@@ -188,6 +201,8 @@ async function commandStart(options) {
         console.log(`catpanel is already running (pid ${daemon.pid}${daemon.info ? `, ${daemon.info.url}` : ''})`);
         return EXIT.ok;
     }
+    if (resolved.mode === 'real' && !options.force && !await startChecks(resolved.config))
+        return EXIT.error;
     if (options.foreground) {
         const echo = (record) => console.log(formatRecord(record));
         const { done, info } = await runDaemon({ ...resolved, echo });
@@ -205,6 +220,7 @@ async function commandStart(options) {
             args.push(`--${name}`, options[name]);
     if (options['dry-run'])
         args.push('--dry-run');
+    args.push('--force');
     const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', out, out], env: { PATH: process.env.PATH, HOME: os.homedir(), LANG: process.env.LANG || 'C.UTF-8' } });
     fs.closeSync(out);
     child.unref();
@@ -287,6 +303,279 @@ function commandLogs(options) {
         }
     }
     return EXIT.ok;
+}
+
+function botOption(value) {
+    const match = /^b?([0-9]{1,3})$/.exec(String(value));
+    const botId = match ? Number.parseInt(match[1], 10) : NaN;
+    if (!(botId >= 1 && botId <= 200))
+        throw new UsageError(`--bot needs b<N> or N with N in 1..200, not ${value}`);
+    return botId;
+}
+
+function printPreflight(report, { problemsOnly = false } = {}) {
+    const shown = problemsOnly ? report.checks.filter((entry) => entry.status !== 'ok') : report.checks;
+    const width = Math.max(0, ...shown.map((entry) => entry.check.length));
+    for (const entry of shown)
+        console.log(`${entry.status.toUpperCase().padEnd(4)}  ${entry.check.padEnd(width)}  ${entry.detail}`);
+    const count = (status) => report.checks.filter((entry) => entry.status === status).length;
+    console.log(report.ok ? `preflight passed (${count('warn')} warning(s))` : `preflight failed: ${count('fail')} check(s) failed, ${count('warn')} warning(s)`);
+}
+
+async function commandPreflight(options) {
+    const botId = botOption(options.bot ?? '1');
+    const { config, mode, configFile } = resolve(options);
+    const report = await runPreflight(config, { botId, mode, host: { repoHelper: REPO_HELPER } });
+    if (options.json) {
+        console.log(JSON.stringify({ config: configFile, mode, ...report }, null, 2));
+    } else {
+        console.log(`preflight for ${report.bot} (${configFile || 'built-in defaults'}${mode === 'dry' ? ', dry run' : ''})`);
+        printPreflight(report);
+    }
+    return report.ok ? EXIT.ok : EXIT.error;
+}
+
+const GENERAL_CHECKS = new Set(['web_password', 'ipc_binary']);
+
+async function startChecks(config) {
+    if (!ensureIpcd(config, { quiet: true }))
+        return false;
+    const bots = config.bots.autostart;
+    const reports = [];
+    for (const botId of bots.length ? bots : [1])
+        reports.push(await runPreflight(config, { botId, mode: 'real', host: { repoHelper: REPO_HELPER } }));
+    const blocking = (entry) => entry.status === 'fail' && (bots.length > 0 || GENERAL_CHECKS.has(entry.check));
+    const failed = reports.filter((report) => report.checks.some(blocking));
+    if (failed.length) {
+        for (const report of failed) {
+            console.log(`preflight for ${report.bot}:`);
+            printPreflight(report, { problemsOnly: true });
+        }
+        console.error('catpanel: not started; fix the FAIL lines (catpanel setup does most of them), or start anyway with --force');
+        return false;
+    }
+    if (bots.length)
+        for (const report of reports)
+            for (const entry of report.checks.filter((check) => check.status === 'warn'))
+                console.log(`warning for ${report.bot}: ${entry.detail}`);
+    return true;
+}
+
+async function ask(question, fallback = '') {
+    const prompt = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+        const answer = await new Promise((resolvePromise) => prompt.question(`${question}${fallback === '' ? '' : ` [${fallback}]`}: `, resolvePromise));
+        return answer.trim() || String(fallback);
+    } finally {
+        prompt.close();
+    }
+}
+
+async function confirm(question, interactive) {
+    if (!interactive)
+        return true;
+    return ['', 'y', 'yes'].includes((await ask(`${question} [Y/n]`)).toLowerCase());
+}
+
+async function setupAnswer(flag, interactive, question, fallback, parse) {
+    if (flag !== undefined || !interactive) {
+        try {
+            return parse(flag ?? fallback);
+        } catch (error) {
+            throw new UsageError(error.message);
+        }
+    }
+    while (true) {
+        try {
+            return parse(await ask(question, fallback));
+        } catch (error) {
+            console.error(`  ${error.message}`);
+        }
+    }
+}
+
+function parseNetwork(value) {
+    if (!NETWORK_MODES[value])
+        throw new Error(`network must be one of ${Object.keys(NETWORK_MODES).join(', ')}, not ${value}`);
+    return value;
+}
+
+async function setupAccounts(file, interactive) {
+    let stat;
+    try {
+        stat = fs.statSync(file);
+    } catch {
+        console.log(`accounts: ${file} does not exist yet; put one login:password per line in it (bot N uses line N)`);
+        return;
+    }
+    const count = readAccounts(file).length;
+    const mode = (stat.mode & 0o777).toString(8);
+    if (!(stat.mode & 0o077)) {
+        console.log(`accounts: ${file}, ${count} account(s), mode ${mode}`);
+        return;
+    }
+    if (await confirm(`accounts: ${file} is mode ${mode}, so other users can read it. Make it private (chmod 600)?`, interactive)) {
+        fs.chmodSync(file, 0o600);
+        console.log(`accounts: ${file} is now mode 600 (${count} account(s))`);
+    } else {
+        console.log(`accounts: ${file} left at mode ${mode}`);
+    }
+}
+
+async function setupPassword(config, options, interactive) {
+    const file = config.web.auth_file;
+    if (!options['password-stdin'] && readAuthFile(file).password) {
+        console.log('browser password: already set (catpanel auth set-password changes it)');
+        return;
+    }
+    let password;
+    if (options['password-stdin']) {
+        password = await readFirstStdinLine();
+        const problem = passwordProblem(password);
+        if (problem)
+            throw new UsageError(`${problem}; the browser password was not set`);
+    } else if (interactive) {
+        while (true) {
+            password = await readSecret('Browser password for the panel: ');
+            const problem = passwordProblem(password);
+            if (problem) {
+                console.error(`  ${problem}`);
+                continue;
+            }
+            if (password === await readSecret('Repeat it: '))
+                break;
+            console.error('  the two passwords differ');
+        }
+    } else {
+        console.log('browser password: not set; run catpanel auth set-password');
+        return;
+    }
+    await setPassword(file, password);
+    console.log(`browser password: set in ${file}`);
+}
+
+async function setupRoot(config, options, interactive) {
+    const needs = rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path));
+    const helperPath = config.root_helper.path;
+    if (!needs.length) {
+        console.log('root helper: not needed by this configuration');
+        return true;
+    }
+    let current = false;
+    try {
+        checkHelperFile(helperPath);
+        current = fs.readFileSync(helperPath).equals(fs.readFileSync(REPO_HELPER));
+    } catch {
+    }
+    if (current && spawnSync(config.root_helper.sudo, ['-n', '-l', helperPath], { stdio: 'ignore' }).status === 0) {
+        console.log(`root helper: ${helperPath} is current, and sudo runs it without a password`);
+        return true;
+    }
+    const rule = sudoersRule(os.userInfo().username, helperPath);
+    const manual = () => {
+        console.log('root helper: skipped. To do it yourself:');
+        console.log(`  sudo install -D -o root -g root -m 0755 ${REPO_HELPER} ${helperPath}`);
+        console.log(`  sudo visudo -f ${SUDOERS_FILE}   and add the line: ${rule.trim()}`);
+    };
+    if (options['no-root']) {
+        manual();
+        return true;
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-sudoers-'));
+    const ruleFile = path.join(dir, 'catpanel');
+    fs.writeFileSync(ruleFile, rule, { mode: 0o644 });
+    try {
+        const steps = rootSteps({ sudo: config.root_helper.sudo, helperPath, ruleFile });
+        console.log(`root helper: needed for ${needs.join(', ')}. Installing it takes root, through sudo:`);
+        for (const step of steps)
+            console.log(`  ${step.argv.join(' ')}`);
+        console.log(`  (the rule: ${rule.trim()})`);
+        if (!await confirm('Run these now? sudo may ask for your password', interactive)) {
+            manual();
+            return true;
+        }
+        for (const step of steps) {
+            const result = spawnSync(step.argv[0], step.argv.slice(1), { stdio: 'inherit' });
+            if (result.status !== 0) {
+                console.error(`catpanel: could not ${step.what} (${result.error ? result.error.message : `exit ${result.status}`}); the steps after it did not run`);
+                return false;
+            }
+        }
+        console.log(`root helper: installed ${helperPath} and ${SUDOERS_FILE}`);
+        return true;
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+async function setupLink(interactive) {
+    const plan = commandLink({ target: SELF });
+    if (plan.state === 'done')
+        return 'catpanel';
+    if (plan.state === 'not_on_path') {
+        console.log(`command: ${plan.dir} is not on PATH, so keep typing ${SELF}`);
+        return SELF;
+    }
+    if (plan.state === 'taken') {
+        console.log(`command: ${plan.link} is something else; left alone`);
+        return SELF;
+    }
+    if (!await confirm(`Add a catpanel command (${plan.link} -> ${SELF})?`, interactive))
+        return SELF;
+    fs.symlinkSync(SELF, plan.link);
+    console.log(`command: ${plan.link} -> ${SELF}; from now on just type catpanel`);
+    return 'catpanel';
+}
+
+async function commandSetup(options) {
+    if (options['dry-run'] || options['state-dir'])
+        throw new UsageError('setup writes the real configuration; it takes neither --dry-run nor --state-dir');
+    if (process.getuid() === 0)
+        throw new UsageError('run setup as the user the bots run as, not as root; it calls sudo itself where it has to');
+    const interactive = !options.yes;
+    if (interactive && !process.stdin.isTTY)
+        throw new UsageError('setup asks its questions on a terminal; without one, use --yes with --accounts, --network, --port and --bots');
+    const file = options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH;
+    const fileConfig = readConfigFile(file);
+    const current = validateConfig(fileConfig, { source: file });
+    console.log(`catpanel setup (${file})`);
+    const accountsFile = await setupAnswer(options.accounts, interactive, 'Accounts file, one login:password per line', accountsDefault(fileConfig), (value) => path.resolve(expandHome(String(value))));
+    if (interactive && options.network === undefined) {
+        console.error('Network for the bots:');
+        for (const [name, mode] of Object.entries(NETWORK_MODES))
+            console.error(`  ${name.padEnd(7)} ${mode.label}`);
+    }
+    const network = await setupAnswer(options.network, interactive, 'Network', networkMode(current.network) ?? 'vpn', parseNetwork);
+    const port = await setupAnswer(options.port, interactive, 'Web port', fileConfig.web?.port ?? SETUP_PORT, parsePort);
+    const bots = await setupAnswer(options.bots, interactive, 'Bots that catpanel start starts (none, 1, or 1,2)', (fileConfig.bots?.autostart ?? [1]).join(',') || 'none', parseBots);
+    const next = setupConfig(fileConfig, { accountsFile, network, port, bots });
+    const config = validateConfig(next, { source: file });
+    const changes = configChanges(fileConfig, next);
+    if (changes.length) {
+        writeConfigFile(file, next);
+        console.log(`config: wrote ${file}`);
+        for (const change of changes)
+            console.log(`  ${change}`);
+    } else {
+        console.log(`config: ${file} already has these settings`);
+    }
+    if (network === 'no-vpn')
+        console.log('  note: without a VPN, Steam and the game servers see this host\'s own IP address');
+    await setupAccounts(config.paths.accounts_file, interactive);
+    if (!ensureIpcd(config))
+        return EXIT.error;
+    await setupPassword(config, options, interactive);
+    const rootDone = await setupRoot(config, options, interactive);
+    const command = await setupLink(interactive);
+    let ready = true;
+    for (const [index, botId] of (bots.length ? bots : [1]).entries()) {
+        const report = await runPreflight(config, { botId, mode: 'real', host: { repoHelper: REPO_HELPER } });
+        console.log(`\npreflight for ${report.bot}:`);
+        printPreflight(report, { problemsOnly: index > 0 });
+        ready &&= report.ok;
+    }
+    console.log(ready ? `\nready: run ${command} start${bots.length ? ` (it starts ${bots.map((id) => `b${id}`).join(', ')})` : ''}` : `\nfix the FAIL lines above, then run ${command} setup again`);
+    return rootDone ? EXIT.ok : EXIT.error;
 }
 
 async function commandDryRun(options) {
@@ -575,6 +864,8 @@ async function main(argv) {
     case 'terminate': return commandBot(options, 'terminate');
     case 'logs': return commandLogs(options);
     case 'dry-run': return commandDryRun(options);
+    case 'preflight': return commandPreflight(options);
+    case 'setup': return commandSetup(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);
     case 'ipc': return commandIpc(options);

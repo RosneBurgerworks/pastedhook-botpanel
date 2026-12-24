@@ -159,3 +159,61 @@ test('the in-jail script binds the host /dev/shm only when the jail has its own,
     assert.deepEqual(noExport.calls, ['mountpoint -q /run/catpanel/shm']);
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+function runHelperAs(home, ...args) {
+    const result = spawnSync('bash', [helper, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function steamHome() {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-steamapps-')));
+    const library = path.join(home, '.local/share/Steam');
+    fs.mkdirSync(path.join(library, 'steamapps/common'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.steam'), { recursive: true });
+    fs.symlinkSync(library, path.join(home, '.steam/steam'));
+    return { home, steamapps: path.join(library, 'steamapps') };
+}
+
+test('steamapps-mount takes no arguments and binds the caller\'s own steamapps, resolved, onto /opt/steamapps', () => {
+    assert.deepEqual(helperCommand({ sudo: 'sudo', helper: '/h' }, 'steamapps-mount', []), ['sudo', '-n', '/h', 'steamapps-mount']);
+    assert.throws(() => helperCommand({ sudo: 'sudo', helper: '/h' }, 'steamapps-mount', ['/etc']), /takes no arguments/);
+    const { home, steamapps } = steamHome();
+    const mount = runHelperAs(home, '--dry-run', 'steamapps-mount');
+    assert.equal(mount.code, 0, mount.stderr);
+    assert.equal(mount.stdout.trim(), `mount --bind -o nosuid\\,nodev ${steamapps} /opt/steamapps`);
+    const extra = runHelperAs(home, '--dry-run', 'steamapps-mount', '/etc');
+    assert.equal(extra.code, 2);
+    assert.match(extra.stderr, /usage/);
+    fs.rmSync(home, { recursive: true, force: true });
+});
+
+test('steamapps-mount refuses a missing source, one that leaves the home through a symlink, and a file', () => {
+    const { home, steamapps } = steamHome();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-outside-'));
+    fs.rmSync(steamapps, { recursive: true });
+    const missing = runHelperAs(home, '--dry-run', 'steamapps-mount');
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /does not exist/);
+    fs.symlinkSync(outside, steamapps);
+    const escaped = runHelperAs(home, '--dry-run', 'steamapps-mount');
+    assert.equal(escaped.code, 1);
+    assert.match(escaped.stderr, /resolves to .*, outside /);
+    fs.rmSync(steamapps);
+    fs.writeFileSync(steamapps, 'not a directory\n');
+    const file = runHelperAs(home, '--dry-run', 'steamapps-mount');
+    assert.equal(file.code, 1);
+    assert.match(file.stderr, /is not a directory/);
+    for (const result of [missing, escaped, file])
+        assert.equal(result.stdout, '', 'nothing printed to run');
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+});
+
+test('steamapps-mount outside --dry-run must come through sudo, and netns verbs need their bot id', { skip: isRoot && 'running as root' }, () => {
+    const result = runHelper('steamapps-mount');
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /must be run through sudo/);
+    const bare = runHelper('--dry-run', 'netns-up');
+    assert.equal(bare.code, 2);
+    assert.match(bare.stderr, /usage/);
+});

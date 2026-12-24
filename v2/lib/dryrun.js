@@ -9,6 +9,7 @@ import { pidAlive } from './display.js';
 
 export const V2_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const FAKE_DIR = path.join(V2_ROOT, 'test', 'fake');
+export const DRY_RUN_UPLINK = 'nordlynx';
 export const DRY_RUN_COMMAND = 'echo catpanel dry run && say hello from the panel';
 export const EXPECTED_PATH = Object.freeze(['idle', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping', 'idle']);
 
@@ -52,6 +53,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         cathook: path.join(fake, 'cathook'),
         x11: path.join(fake, 'x11'),
         jails: path.join(fake, 'jails-root'),
+        sysfs: path.join(fake, 'sys-class-net'),
         state: path.join(baseDir, 'state')
     };
     link(path.join(FAKE_DIR, 'steam'), path.join(dirs.shared, 'steam.sh'));
@@ -65,6 +67,10 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
     writeFile(path.join(dirs.cathook, 'bin/libcathooktextmode.so'), 'fake cathook library for catpanel dry runs; the fake firejail renames LD_PRELOAD so it is never loaded\n');
     const accounts = Array.from({ length: Math.max(...botIds) }, (_, index) => `dryrun_bot${index + 1}:${dryRunPassword(index + 1)}`);
     writeFile(path.join(fake, 'accounts.txt'), `# made-up accounts for catpanel dry runs\n${accounts.join('\n')}\n`, 0o600);
+    writeFile(path.join(dirs.sysfs, 'lo/flags'), '0x9\n');
+    writeFile(path.join(dirs.sysfs, 'eno1/flags'), '0x1003\n');
+    writeFile(path.join(dirs.sysfs, 'nordlynx/flags'), '0x1091\n');
+    writeFile(path.join(fake, 'route'), 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neno1\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\neno1\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n');
     const socketDir = path.join(dirs.x11, '.X11-unix');
     fs.mkdirSync(socketDir, { recursive: true });
     fs.mkdirSync(dirs.jails, { recursive: true });
@@ -74,6 +80,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         bots: { autostart: botIds, kill_grace_seconds: 3 },
         display: { mode: 'per_bot', per_bot: { base: 4200 }, xvfb: path.join(FAKE_DIR, 'Xvfb'), socket_dir: socketDir, lock_dir: dirs.x11, start_timeout_seconds: 5 },
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },
+        network: { sysfs_dir: dirs.sysfs, route_file: path.join(fake, 'route'), nordvpn: path.join(FAKE_DIR, 'nordvpn') },
         steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
         game: { tf2_path: dirs.tf2 },
         ipc: { name: dryRunSegment(baseDir), timeout_seconds: 30, query_interval_ms: 250 },
@@ -144,7 +151,7 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         steam_got_password_and_cleared_env: fileIncludes(status.logs.steam, 'credential env cleared, hardware env absent, password received'),
         tf2_saw_staged_preload_without_hardware_env: fileIncludes(status.logs.game, 'exists=yes, hardware env absent'),
         steam_ready_line_seen: fileIncludes(status.logs.steam, 'System startup time:'),
-        root_helper_calls_recorded: JSON.stringify(system.rootctl.calls.map((argv) => argv.slice(3))) === JSON.stringify([['netns-up', String(botId)], ['netns-down', String(botId)]]),
+        root_helper_calls_recorded: JSON.stringify(system.rootctl.calls.map((argv) => argv.slice(3))) === JSON.stringify([['netns-up', String(botId), DRY_RUN_UPLINK], ['netns-down', String(botId), DRY_RUN_UPLINK]]),
         display_socket_removed: !fs.existsSync(displaySocket),
         staged_preload_removed: !fs.readdirSync(path.join(config.paths.instances_dir, bot.name)).some((entry) => /^\.gl.{6}$/.test(entry)),
         no_processes_left: [...pids, runningStatus?.ipc?.pid].filter(Boolean).every((pid) => !pidAlive(pid)),
