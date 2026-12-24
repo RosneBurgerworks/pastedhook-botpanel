@@ -42,13 +42,13 @@ test('rotating file keeps the configured number of generations and never truncat
     fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('accounts: login:password per line, # comments, passwords never serialised', () => {
+test('accounts: login:password per line, # comments, logins and passwords never serialised', () => {
     const accounts = parseAccounts('# comment\n\nfirst_user:pa:ss:word\n  second_user:x  \nbroken line\n:nologin\n');
     assert.deepEqual(accounts.map((account) => account.login), ['first_user', 'second_user']);
     assert.equal(accounts[0].password(), 'pa:ss:word');
     assert.equal(accountForBot(accounts, 2).login, 'second_user');
     assert.equal(accountForBot(accounts, 3), null);
-    assert.equal(JSON.stringify(accounts[0]), '{"login":"first_user","index":1}');
-    assert.ok(!util.inspect(accounts[0]).includes('pa:ss'));
+    assert.equal(JSON.stringify(accounts[0]), '{"index":1}', 'neither the password nor the login is serialised');
+    assert.equal(util.inspect(accounts[0]), 'Account(#1)');
     assert.ok(!JSON.stringify(redact({ account: accounts[0] })).includes('pa:ss'));
 });

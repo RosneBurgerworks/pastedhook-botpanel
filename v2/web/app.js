@@ -1,0 +1,308 @@
+import * as api from './api.js';
+import { CONFIRM_EXEC_ALL, CONFIRM_STOP_ALL, botRows, confirmed, logLine, parseBotId, summaryText } from './view.js';
+
+const $ = (id) => document.getElementById(id);
+let state = null;
+let events = null;
+let pollTimer = null;
+let logTimer = null;
+let selected = null;
+
+function el(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+        if (key === 'class')
+            node.className = value;
+        else if (key === 'text')
+            node.textContent = value;
+        else if (key.startsWith('on'))
+            node.addEventListener(key.slice(2), value);
+        else if (value === true)
+            node.setAttribute(key, '');
+        else if (value !== false && value !== null && value !== undefined)
+            node.setAttribute(key, String(value));
+    }
+    for (const child of children)
+        node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    return node;
+}
+
+function say(text, kind = 'info') {
+    const node = $('status');
+    node.textContent = text;
+    node.className = kind;
+}
+
+async function guarded(action, done) {
+    try {
+        const result = await action();
+        if (done)
+            say(done);
+        return result;
+    } catch (error) {
+        if (error.status === 401) {
+            showLogin('Your session ended. Log in again.');
+            return null;
+        }
+        say(error.message, 'error');
+        return null;
+    }
+}
+
+const rowNodes = new Map();
+const COLUMNS = 18;
+
+function setText(node, text) {
+    if (node.textContent !== text)
+        node.textContent = text;
+}
+
+function ensureRow(name) {
+    let entry = rowNodes.get(name);
+    if (entry)
+        return entry;
+    const cells = Array.from({ length: COLUMNS }, () => el('td'));
+    cells[0].className = 'bot';
+    cells[3].className = 'reason';
+    const buttons = {
+        start: el('button', { type: 'button', text: 'Start', onclick: () => guarded(() => api.startBot(name), `${name}: start requested`) }),
+        restart: el('button', { type: 'button', text: 'Restart', onclick: () => guarded(() => api.startBot(name), `${name}: restart requested`) }),
+        stop: el('button', { type: 'button', text: 'Stop', onclick: () => guarded(() => api.stopBot(name), `${name}: stop requested`) }),
+        details: el('button', { type: 'button', text: 'Details', onclick: () => openDetail(name) })
+    };
+    const tr = el('tr', { 'data-bot': name }, ...cells, el('td', { class: 'actions' }, buttons.start, buttons.restart, buttons.stop, buttons.details));
+    entry = { tr, cells, buttons };
+    rowNodes.set(name, entry);
+    return entry;
+}
+
+function updateRow(entry, row) {
+    const values = [row.bot, row.label, row.for, row.reason, row.starts, row.failures, row.display, row.pids,
+        row.ipc.id, row.ipc.name, row.ipc.friendid, row.ipc.beat, row.ipc.server, row.ipc.map, row.ipc.team, row.ipc.cls, row.ipc.health, row.ipc.score];
+    values.forEach((value, index) => setText(entry.cells[index], value));
+    if (entry.cells[1].className !== row.stateClass)
+        entry.cells[1].className = row.stateClass;
+    entry.cells[1].title = row.reason;
+    entry.cells[3].title = row.reason;
+    entry.buttons.start.disabled = !row.actions.start;
+    entry.buttons.restart.disabled = !row.actions.restart;
+    entry.buttons.stop.disabled = !row.actions.stop;
+    entry.tr.classList.toggle('selected', selected === row.bot);
+}
+
+function render() {
+    $('summary').textContent = summaryText(state);
+    const rows = botRows(state, Date.now());
+    const body = $('bots-body');
+    const seen = new Set();
+    rows.forEach((row, index) => {
+        const entry = ensureRow(row.bot);
+        updateRow(entry, row);
+        seen.add(row.bot);
+        if (body.children[index] !== entry.tr)
+            body.insertBefore(entry.tr, body.children[index] ?? null);
+    });
+    for (const [name, entry] of rowNodes) {
+        if (!seen.has(name)) {
+            entry.tr.remove();
+            rowNodes.delete(name);
+        }
+    }
+    $('empty').hidden = rows.length > 0;
+    const current = rows.find((row) => row.bot === selected);
+    if (selected && !current)
+        closeDetail();
+    else if (current)
+        $('exec-cmd').disabled = $('exec-send').disabled = !current.actions.exec;
+}
+
+async function refreshLog() {
+    if (!selected)
+        return;
+    const data = await guarded(() => api.getLog(selected, 200));
+    if (!data || data.bot !== selected)
+        return;
+    const box = $('log');
+    const lines = data.records.map(logLine);
+    const signature = lines.map((line) => line.text).join('\n');
+    if (box.dataset.signature === signature)
+        return;
+    box.dataset.signature = signature;
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.replaceChildren(...lines.map((line) => el('div', { class: `log-${line.level}`, text: line.text })));
+    if (atEnd)
+        box.scrollTop = box.scrollHeight;
+}
+
+function openDetail(name) {
+    selected = name;
+    $('detail-title').textContent = name;
+    $('detail').hidden = false;
+    $('log').replaceChildren();
+    delete $('log').dataset.signature;
+    render();
+    refreshLog();
+}
+
+function closeDetail() {
+    selected = null;
+    $('detail').hidden = true;
+    render();
+}
+
+function confirmDialog(text, expected) {
+    const dialog = $('confirm');
+    $('confirm-text').textContent = `${text} Type ${expected} to confirm.`;
+    $('confirm-input').value = '';
+    dialog.returnValue = '';
+    return new Promise((resolve) => {
+        dialog.addEventListener('close', () => resolve(dialog.returnValue === 'ok' && confirmed(expected, $('confirm-input').value)), { once: true });
+        dialog.showModal();
+        $('confirm-input').focus();
+    });
+}
+
+function stopUpdates() {
+    events?.close();
+    events = null;
+    clearInterval(pollTimer);
+    clearInterval(logTimer);
+    pollTimer = null;
+    logTimer = null;
+}
+
+async function poll() {
+    const data = await guarded(() => api.getState());
+    if (data) {
+        state = data;
+        render();
+    }
+}
+
+async function fallback() {
+    const info = await api.session().catch(() => null);
+    if (!info?.authenticated) {
+        showLogin('Your session ended. Log in again.');
+        return;
+    }
+    say('Live updates were interrupted; polling every 2 s.', 'warn');
+    clearInterval(pollTimer);
+    pollTimer = setInterval(poll, 2000);
+    poll();
+}
+
+function startUpdates() {
+    stopUpdates();
+    events = new EventSource('/api/events');
+    events.addEventListener('state', (event) => {
+        state = JSON.parse(event.data);
+        render();
+    });
+    events.addEventListener('end', () => {
+        stopUpdates();
+        fallback();
+    });
+    events.onerror = () => {
+        if (events && events.readyState === EventSource.CLOSED) {
+            events = null;
+            fallback();
+        }
+    };
+    logTimer = setInterval(refreshLog, 3000);
+}
+
+function showLogin(message = '') {
+    stopUpdates();
+    state = null;
+    selected = null;
+    $('detail').hidden = true;
+    for (const entry of rowNodes.values())
+        entry.tr.remove();
+    rowNodes.clear();
+    $('fleet').hidden = true;
+    $('logout').hidden = true;
+    $('login').hidden = false;
+    $('login-error').textContent = message;
+    say('');
+    $('password').focus();
+}
+
+function showFleet() {
+    $('login').hidden = true;
+    $('fleet').hidden = false;
+    $('logout').hidden = false;
+    say('');
+    startUpdates();
+}
+
+function wire() {
+    $('login-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const password = $('password').value;
+        $('password').value = '';
+        try {
+            await api.login(password);
+            showFleet();
+        } catch (error) {
+            $('login-error').textContent = error.status === 429 ? 'Too many failed logins. Wait a minute and try again.' : error.message;
+        }
+    });
+    $('logout').addEventListener('click', async () => {
+        await api.logout().catch(() => {});
+        showLogin('Logged out.');
+    });
+    $('start-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        const id = parseBotId($('start-id').value);
+        if (!id) {
+            say('Give a bot number from 1 to 200.', 'error');
+            return;
+        }
+        guarded(() => api.startBot(`b${id}`), `b${id}: start requested`);
+    });
+    $('stop-all').addEventListener('click', async () => {
+        if (await confirmDialog('Stop every bot?', CONFIRM_STOP_ALL))
+            guarded(() => api.stopAll(), 'stop requested for every bot');
+    });
+    $('exec-all-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const cmd = $('exec-all-cmd').value;
+        if (!cmd.trim())
+            return;
+        if (!await confirmDialog(`Run "${cmd}" on every IPC peer?`, CONFIRM_EXEC_ALL))
+            return;
+        const result = await guarded(() => api.execAll(cmd));
+        if (result) {
+            say(`sent to every peer as command ${result.command_number}`);
+            $('exec-all-cmd').value = '';
+        }
+    });
+    $('exec-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const cmd = $('exec-cmd').value;
+        if (!selected || !cmd.trim())
+            return;
+        const name = selected;
+        const result = await guarded(() => api.exec(name, cmd));
+        if (result) {
+            say(`${name}: sent as command ${result.command_number}`);
+            $('exec-cmd').value = '';
+        }
+    });
+    $('detail-close').addEventListener('click', closeDetail);
+}
+
+async function init() {
+    wire();
+    const info = await api.session().catch(() => null);
+    if (!info) {
+        say('The panel does not answer.', 'error');
+        return;
+    }
+    if (info.authenticated)
+        showFleet();
+    else
+        showLogin(info.password_set ? '' : 'No password is set yet. Run catpanel auth set-password on the host.');
+}
+
+init();

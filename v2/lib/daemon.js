@@ -5,8 +5,13 @@ import { createBotSystem } from './system.js';
 import { pidAlive } from './display.js';
 import { botIdFromName } from './paths.js';
 import { VERSION } from './version.js';
-import { createWeb } from './web.js';
+import { fileURLToPath } from 'node:url';
+import { createWeb, staticRoutes } from './web.js';
+import { readTail } from './log.js';
 import { IpcError, prepareCommand } from './ipc.js';
+
+const WEB_DIR = fileURLToPath(new URL('../web', import.meta.url));
+export const WEB_FILES = Object.freeze(['index.html', 'app.js', 'api.js', 'view.js', 'style.css']);
 
 export function runtimeFiles(config) {
     const dir = config.paths.runtime_dir;
@@ -74,6 +79,53 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         }
     }
 
+    function parseBot(name) {
+        const botId = botIdFromName(String(name)) ?? (/^[0-9]{1,3}$/.test(String(name)) ? Number.parseInt(name, 10) : null);
+        return botId && botId >= 1 && botId <= 200 ? botId : null;
+    }
+
+    function botLog(name, lines) {
+        const botId = parseBot(name);
+        if (!botId)
+            return { status: 400, body: { error: `invalid bot ${name}` } };
+        const count = Math.min(Math.max(Number.parseInt(lines ?? '200', 10) || 200, 1), 2000);
+        return { body: { bot: `b${botId}`, records: readTail(path.join(config.paths.logs_dir, `b${botId}.log`), { lines: count }) } };
+    }
+
+    function stopAll(body) {
+        if (body.confirm !== 'stop-all')
+            return { status: 400, body: { error: 'stop_all needs confirm: "stop-all"' } };
+        if (shuttingDown)
+            return { status: 409, body: { error: 'daemon is shutting down' } };
+        const stopped = [];
+        for (const bot of system.runners.values()) {
+            bot.stop('stop all requested over the API');
+            stopped.push(bot.name);
+        }
+        system.log.info('stop all requested over the API', { bots: stopped.length });
+        return { status: 202, body: { ok: true, stopping: stopped } };
+    }
+
+    function streamEvents(ctx) {
+        const { req, res } = ctx;
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+        const push = () => {
+            if (!ctx.stillValid()) {
+                res.write('event: end\ndata: {"reason":"session ended"}\n\n');
+                close();
+                res.end();
+                return;
+            }
+            res.write(`event: state\ndata: ${JSON.stringify(state())}\n\n`);
+        };
+        const timer = setInterval(push, 1000);
+        const close = () => clearInterval(timer);
+        req.on('close', close);
+        res.on('close', close);
+        push();
+        return undefined;
+    }
+
     function ipcExec(body) {
         if (body.bot !== undefined) {
             const botId = botIdFromName(String(body.bot)) ?? (/^[0-9]{1,3}$/.test(String(body.bot)) ? Number.parseInt(body.bot, 10) : null);
@@ -96,7 +148,11 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         { method: 'POST', path: /^\/api\/bot\/([^/]+)\/terminate$/, access: 'user', handler: (ctx) => botAction(ctx.match[1], 'terminate') },
         { method: 'GET', path: /^\/api\/ipc$/, access: 'user', handler: async () => ({ body: await ipcView() }) },
         { method: 'POST', path: /^\/api\/ipc\/exec$/, access: 'user', handler: (ctx) => ipcExec(ctx.body) },
-        { method: 'POST', path: /^\/api\/ipc\/exec_all$/, access: 'user', handler: (ctx) => ipcSend(-1, ctx.body.cmd, 'exec_all') },
+        { method: 'POST', path: /^\/api\/ipc\/exec_all$/, access: 'user', handler: (ctx) => ctx.body.confirm === 'exec-all' ? ipcSend(-1, ctx.body.cmd, 'exec_all') : { status: 400, body: { error: 'exec_all needs confirm: "exec-all"' } } },
+        { method: 'GET', path: /^\/api\/bot\/([^/]+)\/log$/, access: 'user', handler: (ctx) => botLog(ctx.match[1], ctx.url.searchParams.get('lines')) },
+        { method: 'POST', path: /^\/api\/bots\/stop_all$/, access: 'user', handler: (ctx) => stopAll(ctx.body) },
+        { method: 'GET', path: /^\/api\/events$/, access: 'user', handler: (ctx) => streamEvents(ctx) },
+        ...staticRoutes(WEB_DIR, WEB_FILES),
         { method: 'POST', path: /^\/api\/ipc\/unlock$/, access: 'user', handler: async () => {
             const result = await system.ipc.unlock();
             system.log.warn(`IPC mutex unlock requested over the API (was locked: ${result.was_locked})`);

@@ -209,7 +209,7 @@ export class BotRunner extends EventEmitter {
             throw new Error(`IPC server not ready: ${ipc.error}`);
         if (this.config.network.isolate)
             await this.rootctl.netnsUp(this.botId, this.config.network.uplink);
-        this.logger.info(`prepared ${this.home.home}`, { account: account.login, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
+        this.logger.info(`prepared ${this.home.home}`, { account: account.index, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
         return { type: 'prepared' };
     }
 
@@ -217,14 +217,23 @@ export class BotRunner extends EventEmitter {
         const raw = this.raw[kind];
         raw.mark(`${this.name} ${kind} spawn attempt=${this.state.attempt} argv0=${command.argv[0]}`);
         const child = spawn(command.argv[0], command.argv.slice(1), { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-        const splitter = lineSplitter((line) => onLine(line));
-        for (const stream of [child.stdout, child.stderr]) {
-            stream.on('data', (chunk) => {
-                raw.write(chunk);
-                splitter.push(chunk);
-            });
-        }
+        const splitter = lineSplitter((line) => {
+            raw.write(`${this.maskSecrets(line)}\n`);
+            onLine(line);
+        });
+        for (const stream of [child.stdout, child.stderr])
+            stream.on('data', (chunk) => splitter.push(chunk));
         return { child, splitter };
+    }
+
+    maskSecrets(line) {
+        let text = line;
+        const secrets = this.account ? [[this.account.password(), '<password>'], [this.account.login, '<login>']] : [];
+        for (const [secret, mask] of secrets) {
+            if (secret && secret.length >= 3 && text.includes(secret))
+                text = text.split(secret).join(mask);
+        }
+        return text;
     }
 
     baseEnv() {

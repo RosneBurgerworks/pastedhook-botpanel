@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import {
     AuthState, CSRF_HEADER, LoginLimiter, SESSION_COOKIE, SessionStore, allowedHosts, expiredSessionCookie,
     normalizeHost, parseCookies, sameOrigin, sessionCookie, tokensEqual, verifyPassword
@@ -56,6 +58,28 @@ async function readJson(req) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         throw new HttpError(400, 'the body must be a JSON object');
     return value;
+}
+
+const CONTENT_TYPES = Object.freeze({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' });
+
+export function staticRoutes(dir, files) {
+    return files.map((file) => {
+        const type = CONTENT_TYPES[path.extname(file)];
+        if (!type || file.includes('/'))
+            throw new Error(`cannot serve ${file}`);
+        const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const pattern = file === 'index.html' ? /^\/(?:index\.html)?$/ : new RegExp(`^\\/${escaped}$`);
+        return {
+            method: 'GET',
+            path: pattern,
+            access: 'public',
+            handler: async (ctx) => {
+                const body = await fs.promises.readFile(path.join(dir, file));
+                ctx.res.writeHead(200, { 'content-type': type, 'content-length': body.length, 'cache-control': 'no-cache' });
+                ctx.res.end(body);
+            }
+        };
+    });
 }
 
 export function createWeb({ config, log, token, routes = [], now = Date.now }) {
@@ -179,7 +203,10 @@ export function createWeb({ config, log, token, routes = [], now = Date.now }) {
                 throw new HttpError(403, 'missing or wrong X-CSRF-Token header');
         }
         const body = req.method === 'GET' ? null : await readJson(req);
-        const ctx = { req, res, url, match: route.path.exec(url.pathname), identity, body, address: req.socket.remoteAddress ?? null };
+        const ctx = {
+            req, res, url, match: route.path.exec(url.pathname), identity, body, address: req.socket.remoteAddress ?? null,
+            stillValid: () => identity?.kind !== 'session' || Boolean(sessions.lookup(identity.session.id))
+        };
         const result = await route.handler(ctx);
         if (result === undefined || res.headersSent)
             return;

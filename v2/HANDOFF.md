@@ -1,6 +1,6 @@
-# botpanel v2 — handoff after phases 1–5 (2026-12-24)
+# botpanel v2 — handoff after phases 1–6 (2026-12-24)
 
-Phases 1–5 of `DESIGN.md` are built in `v2/` and pass their checks. On 2026-12-24 the scope grew (the user: "i mean ui too and auth and rework ipc-server"): v2 also replaces `auth.js`, the browserify UI and `catbot-ipc-server-main`. `DESIGN.md` has the new sections 4.6–4.8, 7, and phases 4 (auth), 5 (IPC server) and 6 (web UI); the former phases 4–6 are now 7–9. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
+Phases 1–6 of `DESIGN.md` are built in `v2/` and pass their checks. On 2026-12-24 the scope grew (the user: "i mean ui too and auth and rework ipc-server"): v2 also replaces `auth.js`, the browserify UI and `catbot-ipc-server-main`. `DESIGN.md` has the new sections 4.6–4.8, 7, and phases 4 (auth), 5 (IPC server) and 6 (web UI); the former phases 4–6 are now 7–9. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
 
 ## Phase 4: authentication (2026-12-24)
 
@@ -33,7 +33,7 @@ Differences from the old `auth.js`, all deliberate:
 5. CSRF and DNS rebinding are blocked: SameSite=Strict, same Origin, the CSRF header, the Host allow list. The old GET routes that changed state are gone.
 6. Rate limit: 10 failures per address per minute as before, plus 30 in total, and a blocked client costs no scrypt run.
 
-Not done in phase 4: the login page (phase 6); TLS (use an SSH tunnel, or `web.secure_cookies` behind an HTTPS proxy); the limiter lives in memory and starts empty after a restart; one operator password, no per-user accounts.
+Not done in phase 4: TLS (use an SSH tunnel, or `web.secure_cookies` behind an HTTPS proxy); the limiter lives in memory and starts empty after a restart; one operator password, no per-user accounts.
 
 ## Phase 5: IPC server (2026-12-24)
 
@@ -79,6 +79,38 @@ Differences from `catbot-ipc-server-main`, all deliberate:
 Not done in phase 5; phase 7 must verify:
 - real cathook against `catpanel-ipcd`: `cat set ipc.server` taking effect before `cat_ipc_connect`; no new file in cathook's `configs/autosaves/`; matching through firejail's PID namespace (`NSpid`); the friend id arriving within `ipc.identity_timeout_seconds`;
 - `jail.private_dev` with ipc-inject and the v2 segment name (the inject binds the whole `/dev/shm`, so it should work).
+
+## Phase 6: web UI (2026-12-24)
+
+| file | what it does |
+|---|---|
+| `web/index.html`, `web/style.css` | Login page and fleet view, light and dark. No inline script, style attribute or `<style>` element, so the strict CSP needs no exception. |
+| `web/view.js` | Pure functions: row models (state labels in lifecycle order, time in state, IPC columns with team and class names), the summary line, which actions each state allows, log lines, bot numbers, typed confirmations. Tested under node:test. |
+| `web/api.js` | Same-origin fetch; keeps the CSRF token from `/api/session` or the login and sends it with every POST. |
+| `web/app.js` | DOM binding. The table uses keyed rows that keep their elements across updates; replacing them every second lost clicks and reset focus, which the browser check caught. Live state over Server-Sent Events, with polling as fallback. A detail panel with log tail and console command; start by number; "Run on all…" and "Stop all…" behind a typed confirmation dialog; logout. Data goes in only through `textContent`. |
+| `lib/daemon.js` | Serves the five files from a fixed list (`WEB_FILES`). `GET /api/events` sends the state every second; it re-checks the session on each tick and ends with `event: end` once the session is gone. `GET /api/bot/:bot/log?lines=N` returns the last N records (at most 2,000), read from the end of the file. `POST /api/bots/stop_all` needs `confirm: "stop-all"`, and `POST /api/ipc/exec_all` now needs `confirm: "exec-all"` (the CLI sends it). |
+| `lib/web.js`, `lib/log.js` | `staticRoutes`, `ctx.stillValid()`; `readTail`. |
+
+Also fixed in phase 6, found during the browser check: the "prepared" record had logged the Steam login name since phase 3, and the UI's log panel would have shown it.
+- The record now logs the account number.
+- `Account`'s JSON and inspect forms no longer include the login.
+- Raw Steam and TF2 output is written with the bot's login and password masked as `<login>` and `<password>`; the real Steam client prints the account name when it logs in.
+- The new dry-run check `steam_login_masked` shows that the fake Steam's echoed `-login` is masked and that the login appears in no log file.
+
+Tested with `node --test v2/test` → tests 134 / pass 134 / fail 0, about 16.5 s, twice in a row; no segment or process left:
+- `view.test.js` (4): every supervisor state has a label in lifecycle order, a class and consistent actions; rows are sorted by bot number and carry the IPC columns; the summary, durations, log lines, bot numbers and confirmations. A scan of `web/` finds no HTML sink (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, inline handlers, `javascript:`), no inline script, no style attribute and no `<style>`.
+- `ui.test.js` (3):
+  - the five files are served with the CSP and their content types, byte-identical to `web/`; every module import is a served file; `web/` holds nothing else; `/lib/auth.js`, `/../lib/auth.js`, `/%2e%2e/lib/auth.js`, `/web/app.js`, `/package.json` and others give 404;
+  - SSE needs a session, carries bots and IPC state, and ends with `event: end` after logout-all;
+  - the log tail (5 lines; a missing log is empty; a bad bot is 400; it needs auth); `exec_all` and `stop_all` are refused without the exact confirmation word and accepted with it, and b1 goes back to idle.
+- In the desktop app's built-in browser, against a dry-run daemon. The test password was generated for the run, stored only as its hash and deleted afterwards.
+  - Login worked; the table showed b1 `running` with reason `IPC peer 1 (fake b1)`, its friend id and heartbeat; a row's button element survived the live updates.
+  - The detail panel sent `say hello from the ui && echo done`, and the fake bot's game log has `say hello from the ui ; echo done`; the daemon log has only target and length.
+  - "Stop all…" with a wrong word did nothing; with `stop-all` it stopped b1, and the log panel followed.
+  - Logout returned to the login page, and `/api/state` was 401 afterwards.
+  - The console showed no errors, so no CSP violation either.
+
+Not done in phase 6: no config editor (the config file stays the source; `catpanel config show` prints it); per-bot memory and CPU and the crash bundles come in phase 8; the table has 19 columns and scrolls sideways on narrow screens; the UI was checked only in the built-in browser (Chromium).
 
 ## Phases 1–3 (2026-12-23)
 
@@ -176,9 +208,9 @@ Not done in phase 5; phase 7 must verify:
 - Account generations (`accounts<N>.txt`).
 - Bot quota fill (`max_concurrent_bots`, `/api/quota`, `/api/concurrent`).
 
-## Next: phase 6 (web UI), then the first real one-bot run (phase 7, user present)
+## Next: the first real one-bot run (phase 7, user present)
 
-Phase 6 builds the UI on the phase 4 auth and the phase 5 IPC API (DESIGN 4.8). For phase 7, the Steam log watcher must be checked against real Steam output. Then, with the user:
+Code first: check the Steam log watcher against real Steam output. Then, with the user:
 
 1. The user installs the helper and its sudoers rule (v2 never runs sudo itself):
    `sudo install -o root -g root -m 0755 v2/helper/catpanel-root /usr/local/libexec/catpanel-root`, and with `sudo visudo -f /etc/sudoers.d/catpanel` the line `sunny ALL=(root) NOPASSWD: /usr/local/libexec/catpanel-root`.

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>catpanel</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <h1>catpanel</h1>
+  <p id="summary"></p>
+  <button id="logout" type="button" hidden>Log out</button>
+</header>
+<main>
+  <section id="login" hidden>
+    <h2>Log in</h2>
+    <form id="login-form">
+      <label for="password">Panel password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Log in</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+  </section>
+
+  <section id="fleet" hidden>
+    <div class="toolbar">
+      <form id="start-form">
+        <label for="start-id">Bot</label>
+        <input id="start-id" inputmode="numeric" placeholder="b1" size="5" autocomplete="off">
+        <button type="submit">Start</button>
+      </form>
+      <form id="exec-all-form">
+        <label for="exec-all-cmd">Command for every bot</label>
+        <input id="exec-all-cmd" placeholder="say hello" autocomplete="off" maxlength="4047">
+        <button type="submit">Run on all…</button>
+      </form>
+      <button id="stop-all" type="button" class="danger">Stop all…</button>
+    </div>
+
+    <div class="table-wrap">
+      <table id="bots">
+        <thead>
+          <tr>
+            <th>bot</th><th>state</th><th>for</th><th>reason</th><th>starts</th><th>failures</th><th>display</th><th>Steam / TF2 pid</th>
+            <th>IPC</th><th>name</th><th>friend id</th><th>beat</th><th>server</th><th>map</th><th>team</th><th>class</th><th>health</th><th>score</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="bots-body"></tbody>
+      </table>
+      <p id="empty" class="muted">No bots yet. Start one with its number, or list them in bots.autostart.</p>
+    </div>
+
+    <section id="detail" hidden>
+      <div class="detail-head">
+        <h2 id="detail-title"></h2>
+        <button id="detail-close" type="button">Close</button>
+      </div>
+      <form id="exec-form">
+        <label for="exec-cmd">Console command</label>
+        <input id="exec-cmd" placeholder="echo hello" autocomplete="off" maxlength="4047">
+        <button id="exec-send" type="submit">Run</button>
+      </form>
+      <div id="log" class="log" role="log" aria-live="polite"></div>
+    </section>
+  </section>
+
+  <p id="status" role="status"></p>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <input id="confirm-input" autocomplete="off" aria-label="confirmation">
+    <menu>
+      <button value="cancel">Cancel</button>
+      <button value="ok" class="danger">Confirm</button>
+    </menu>
+  </form>
+</dialog>
+</body>
+</html>

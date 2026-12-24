@@ -145,7 +145,8 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         no_processes_left: [...pids, runningStatus?.ipc?.pid].filter(Boolean).every((pid) => !pidAlive(pid)),
         ipc_peer_matched: Boolean(runningStatus?.ipc?.id > 0 && /^IPC peer \d+/.test(runningStatus.reason ?? '')),
         autoexec_names_segment: fileIncludes(status.logs.game, `connects to ${config.ipc.name}`),
-        ipc_exec_delivered: fileIncludes(status.logs.game, Buffer.from(DRY_RUN_COMMAND.replace(' && ', ' ; ')).toString('hex'))
+        ipc_exec_delivered: fileIncludes(status.logs.game, Buffer.from(DRY_RUN_COMMAND.replace(' && ', ' ; ')).toString('hex')),
+        steam_login_masked: fileIncludes(status.logs.steam, '-login <login> <password>') && fs.readdirSync(config.paths.logs_dir).every((file) => !fileIncludes(path.join(config.paths.logs_dir, file), `dryrun_bot${botId}`))
     };
     await system.close();
     checks.ipc_segment_removed = !fs.existsSync(path.join('/dev/shm', config.ipc.name));

@@ -144,7 +144,8 @@ A REST API under `/api/` for the CLI and the new UI (4.8), bound to 127.0.0.1 by
   - a summary: mode, bots per state, displays, IPC server;
   - the bot table: state and reason, time in state, restarts and failures, display, Steam and game pids, IPC id, persona, friend id, server, map, team, class, health, score, heartbeat age;
   - per-bot start, stop, restart, exec and log tail; fleet start, stop and exec-all. Fleet stop and exec-all need a typed confirmation.
-- Live updates over Server-Sent Events (`GET /api/events`: transitions and IPC snapshots), with polling as a fallback.
+- Live updates over Server-Sent Events (`GET /api/events`: the state every second, IPC included), with polling as a fallback. The stream re-checks the session on every tick and ends when it is gone.
+- The UI's routes: `/api/session`, `/api/login`, `/api/logout`, `/api/state`, `/api/events`, `/api/bot/:bot/log`, `/api/bot/:bot/restart` and `/terminate`, `/api/ipc/exec`, and the fleet actions `/api/ipc/exec_all` and `/api/bots/stop_all`, which the API itself refuses without the confirmation word (`exec-all`, `stop-all`), as the old panel required `confirm=restart-all`.
 - Data is rendered with `textContent` only. The view logic (row models, formatting, which actions a state allows) is plain functions tested under node:test; the DOM layer only binds them.
 - Not carried over: quota and concurrency editors (scheduler keys are config), the ban tracker (deferred), the per-bot autorestart toggle (stop does that), the Steam login timeout editor (config).
 
@@ -155,9 +156,9 @@ Phases 4–6 were added on 2026-12-24, when the scope grew to replace the UI, au
 1. Skeleton: config schema, CLI, daemon, logging, `status`, web `/api/health`. Unit tests for config. *(done)*
 2. Command builders as pure functions (firejail session, game join, TF2 launch line) with golden tests that compare against what `bot.js` generates today for the same settings. *(done)*
 3. Display pool, privileged helper, bot home preparation; dry-run with fake `steam` and `tf_linux64` executables under `test/fake/`. *(done)*
-4. Auth (4.6): `lib/auth.js`, `lib/web.js` (router, headers, Host and Origin checks), `catpanel auth set-password | status | logout-all`. Tests: hashing, sessions (idle, absolute, persistence), CSRF, Host check, rate limit, bearer path, no secret in any log.
-5. IPC server (4.7): `catpanel-ipcd`, `lib/ipc.js`, peer matching, supervisor IPC events, `catpanel ipc ...`, autoexec segment name. Tests run against a client built from cathook's real SimpleIPC header when it is present (short and long commands, targeting, ring wrap, slot reuse after a long command, sweep, adoption, stuck lock), always on throwaway segment names, never `cathook_followbot_server`.
-6. Web UI (4.8) on top of 4 and 5; dry run shown in the UI.
+4. Auth (4.6): `lib/auth.js`, `lib/web.js` (router, headers, Host and Origin checks), `catpanel auth set-password | status | logout-all`. Tests: hashing, sessions (idle, absolute, persistence), CSRF, Host check, rate limit, bearer path, no secret in any log. *(done)*
+5. IPC server (4.7): `catpanel-ipcd`, `lib/ipc.js`, peer matching, supervisor IPC events, `catpanel ipc ...`, autoexec segment name. Tests run against a client built from cathook's real SimpleIPC header when it is present (short and long commands, targeting, ring wrap, slot reuse after a long command, sweep, adoption, stuck lock), always on throwaway segment names, never `cathook_followbot_server`. *(done)*
+6. Web UI (4.8) on top of 4 and 5; dry run shown in the UI. *(done)*
 7. Steam start and log watcher on the real client, game start, preload staging, IPC with real cathook, restart policy. First real run: one bot, user present.
 8. Crash bundles, metrics.
 9. `catpanel setup` (one-time, replaces the install half of `start`), `catpanel update`; cut-over notes; old scripts stay until the user removes them.

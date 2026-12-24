@@ -112,3 +112,33 @@ export function formatRecord(record) {
     const extra = Object.keys(rest).length ? ' ' + JSON.stringify(rest) : '';
     return `${t} ${level.padEnd(5)} ${bot ? bot + ' ' : ''}${msg}${extra}`;
 }
+
+export function readTail(file, { lines = 200, bytes = 262144 } = {}) {
+    let fd;
+    try {
+        fd = fs.openSync(file, 'r');
+    } catch (error) {
+        if (error.code === 'ENOENT')
+            return [];
+        throw error;
+    }
+    try {
+        const size = fs.fstatSync(fd).size;
+        const length = Math.min(size, bytes);
+        const buffer = Buffer.alloc(length);
+        fs.readSync(fd, buffer, 0, length, size - length);
+        const text = buffer.toString('utf8');
+        const all = text.split('\n').filter(Boolean);
+        if (length < size)
+            all.shift();
+        return all.slice(-lines).map((line) => {
+            try {
+                return JSON.parse(line);
+            } catch {
+                return { level: 'info', msg: line };
+            }
+        });
+    } finally {
+        fs.closeSync(fd);
+    }
+}

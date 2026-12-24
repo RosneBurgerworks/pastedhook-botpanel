@@ -19,7 +19,7 @@ const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
 const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
 
-const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-5)
+const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-6)
 
 usage: catpanel <command> [options]
 
@@ -484,7 +484,7 @@ async function ipcConsole(daemon) {
                     throw new Error('undefined command');
                 const sent = command === 'exec'
                     ? await api(daemon, 'POST', '/api/ipc/exec', { target: request.target, cmd: request.cmd }, { raw: true })
-                    : await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: request.cmd }, { raw: true });
+                    : await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: request.cmd, confirm: 'exec-all' }, { raw: true });
                 if (sent.status !== 200)
                     throw new Error(sent.body.error || `HTTP ${sent.status}`);
                 result = {};
@@ -544,7 +544,7 @@ async function commandIpc(options) {
     case 'exec-all': {
         if (!text)
             throw new UsageError('ipc exec-all needs a command');
-        const sent = await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: text });
+        const sent = await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: text, confirm: 'exec-all' });
         console.log(`sent to every peer as command ${sent.command_number} (${sent.bytes} bytes, type ${sent.type})`);
         return EXIT.ok;
     }

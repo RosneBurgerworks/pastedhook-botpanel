@@ -16,11 +16,11 @@ export class Account {
     }
 
     toJSON() {
-        return { login: this.login, index: this.index };
+        return { index: this.index };
     }
 
     [util.inspect.custom]() {
-        return `Account(${this.login} #${this.index})`;
+        return `Account(#${this.index})`;
     }
 }
 
