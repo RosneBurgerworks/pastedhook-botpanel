@@ -33,6 +33,8 @@ The user asked "is there catpanel update?" and then for one. `catpanel update [-
 
 `--plan` prints every decision without pulling, cloning, building or installing. On this machine on 2026-12-24 it said: this branch has no upstream; `~/pastedhook` has 23 locally changed files, so no pull; it would build commit `0b7b741` in `~/.local/state/catpanel/cathook`, configure first because that copy has no build yet, and install into `/opt/cathook/bin`; catpanel-ipcd up to date; root helper current. The library the bots load today was built by the old `./update` in place, from the working tree as it was then, so the first `catpanel update` replaces it with a build of the last commit, without those 23 changes.
 
+First real run, the same day, in the user's terminal: it cloned `~/pastedhook`, configured Textmode with IPC and built commit `0b7b741` with 6 jobs in 1 min 13 s, then installed `libcathook.so` (3,741,624 bytes, sha256 `d7c6bcdacc9a…`) under the three names, replacing the old `./update`'s in-place build of 2026-12-23 21:21 (3,833,040 bytes, `c0849c1f7331…`). Afterwards `~/pastedhook` had no file newer than the run, its 23 changes and its IMGUI `build/` intact; the copy and its build take 297 MB. Not yet started in a bot.
+
 Not in it yet: navmeshes (this pastedhook reads them only from TF2's `maps` and `download/maps`, and the old database checkout and `/opt/cathook/navmeshes` are root-owned), system packages, and cloning pastedhook when no tree exists. Tests in `test/update.test.js`: pulls on temporary repositories, the build copy following commits but not edits, and a whole `catpanel update` with a fake `cmake`, each in a temporary directory.
 
 ## Phase 7 run (2026-12-24, the user at the machine)
