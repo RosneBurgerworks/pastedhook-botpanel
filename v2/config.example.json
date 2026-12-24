@@ -91,6 +91,7 @@
     "overlay_dir": "/opt/cathook/steam-overlays",
     "steamapps_mount": true,
     "steamapps_source": null,
+    "cached_login": false,
     "vgui": true,
     "vgui_target_version": "1689034492",
     "window_options": null,

@@ -162,3 +162,15 @@ test('-condebug is added at the end only when the console is captured', async ()
     assert.equal(tf2Args(config.game, 1, { consoleLog: true }).at(-1), '-condebug');
     assert.ok(tf2Script(config, { botId: 1, name: 'b1', gamePath: '/g', runtimeScript: null, steamid32: '', preload: '', display: ':1', xauthority: '', lavapipePresent: false, consoleLog: true }).endsWith(' -condebug'));
 });
+
+test('the credential prefix adds -login <user> <password>, or -login <user> alone when the password is empty, and clears both variables', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const run = (env) => spawnSync('sh', ['-c', `${CREDENTIAL_PREFIX}printf '<%s>\\n' "$@"; printf 'left:%s\\n' "\${CATPANEL_STEAM_LOGIN:-}\${CATPANEL_STEAM_PASSWORD:-}"`, 'steam-session', '-vgui'], { encoding: 'utf8', env: { PATH: process.env.PATH, ...env } }).stdout;
+    assert.equal(run({ CATPANEL_STEAM_LOGIN: 'made_up_user', CATPANEL_STEAM_PASSWORD: 'made up pw' }), '<-vgui>\n<-login>\n<made_up_user>\n<made up pw>\nleft:\n');
+    assert.equal(run({ CATPANEL_STEAM_LOGIN: 'made_up_user', CATPANEL_STEAM_PASSWORD: '' }), '<-vgui>\n<-login>\n<made_up_user>\nleft:\n');
+    assert.equal(run({}), '<-vgui>\nleft:\n');
+    const config = validateConfig({ steam: { cached_login: true } });
+    const [account] = parseAccounts('made_up_user:made-up-password\n');
+    const spec = steamSessionSpec(config, { botId: 1, jailName: 'b1', botHome: '/home/u/b1', jailHome: '/home/u', display: ':101', xauthority: '', steamPreload: '', account });
+    assert.deepEqual(spec.credentials, { login: 'made_up_user', password: '' });
+});

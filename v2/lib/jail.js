@@ -4,7 +4,7 @@ export const STEAM_SESSION_SCRIPT = 'mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XD
 
 export const CREDENTIAL_ENV = Object.freeze({ login: 'CATPANEL_STEAM_LOGIN', password: 'CATPANEL_STEAM_PASSWORD' });
 
-export const CREDENTIAL_PREFIX = 'if [ -n "${CATPANEL_STEAM_LOGIN:-}" ]; then set -- "$@" -login "$CATPANEL_STEAM_LOGIN" "${CATPANEL_STEAM_PASSWORD:-}"; fi; unset CATPANEL_STEAM_LOGIN CATPANEL_STEAM_PASSWORD; ';
+export const CREDENTIAL_PREFIX = 'if [ -n "${CATPANEL_STEAM_LOGIN:-}" ]; then set -- "$@" -login "$CATPANEL_STEAM_LOGIN" ${CATPANEL_STEAM_PASSWORD:+"$CATPANEL_STEAM_PASSWORD"}; fi; unset CATPANEL_STEAM_LOGIN CATPANEL_STEAM_PASSWORD; ';
 
 export const HEADLESS_STEAM_FIREJAIL_ENV = Object.freeze([
     '--env=LIBGL_ALWAYS_SOFTWARE=1',

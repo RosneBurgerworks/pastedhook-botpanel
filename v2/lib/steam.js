@@ -141,7 +141,7 @@ export function steamSessionSpec(config, context) {
             vgui: steam.vgui,
             windowOptions: steam.window_options
         }),
-        credentials: context.account ? { login: context.account.login, password: context.account.password() } : null
+        credentials: context.account ? { login: context.account.login, password: config.steam.cached_login ? '' : context.account.password() } : null
     };
 }
 
