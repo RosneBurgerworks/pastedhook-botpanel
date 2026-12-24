@@ -45,7 +45,7 @@ Bot lifecycle today (`bot.js`):
 
 ```
 v2/
-  bin/catpanel            CLI: setup | preflight | start | stop | status | restart <bot> | logs <bot> | auth | ipc | crash <bot>
+  bin/catpanel            CLI: setup | update | preflight | start | stop | status | restart <bot> | logs <bot> | auth | ipc | crash <bot>
   lib/config.js           one schema with defaults, validation, documentation for every option
   lib/accounts.js         account file reader; secrets never logged or put in argv
   lib/supervisor.js       bot state machine and restart policy (pure, event driven, unit tested)
@@ -63,6 +63,7 @@ v2/
   lib/network.js          uplink choice: the VPN rule (network.require_vpn) or the default route
   lib/preflight.js        read-only checks before a real start (catpanel preflight, catpanel start, catpanel setup)
   lib/setup.js            catpanel setup: config answers, sudoers rule, catpanel-ipcd build
+  lib/update.js           catpanel update: fast-forward pulls, the cathook build copy, library install
   helper/catpanel-root    the only code that runs as root (see 4.2)
   ipc/                    catpanel-ipcd, the IPC manager (C++20, libc only) and its layout header
   web/                    UI (plain ES modules, no bundler) (4.8)
@@ -165,7 +166,7 @@ Phases 4–6 were added on 2026-12-24, when the scope grew to replace the UI, au
 6. Web UI (4.8) on top of 4 and 5; dry run shown in the UI. *(done)*
 7. Steam start and log watcher on the real client, game start, preload staging, IPC with real cathook, restart policy. First real run: one bot, user present (plan in `PHASE7.md`). *(first run passed 2026-12-24: b1 reached `running` through the real cathook IPC peer and left nothing behind; the optional crash and cached-login tests are open)* Prep done 2026-12-24: `catpanel preflight`, `network.require_vpn`, the `steamapps-mount` verb and, pulled forward from phase 9 because the user asked for fewer manual steps, a first `catpanel setup` plus checks before every real `catpanel start`.
 8. Crash bundles, metrics.
-9. `catpanel update`; the rest of `catpanel setup` (it exists since phase 7 prep: config answers, accounts file mode, `catpanel-ipcd` build, browser password, root helper and sudoers rule through sudo, `~/.local/bin/catpanel`; still missing: `/etc/catpanel/root.conf` for a steamapps outside `~/.steam/steam`, the shared Steam seed, cathook install, the system packages the old `start` installs); cut-over notes; old scripts stay until the user removes them.
+9. `catpanel update` *(first version 2026-12-24: pulls this repo and the cathook tree when they are clean, builds the commit the cathook tree is on in v2's own clone with Textmode and IPC, installs it as the three library names, rebuilds catpanel-ipcd, reinstalls a changed root helper; navmeshes and system packages are not in it yet)*; the rest of `catpanel setup` (it exists since phase 7 prep: config answers, accounts file mode, `catpanel-ipcd` build, browser password, root helper and sudoers rule through sudo, `~/.local/bin/catpanel`; still missing: `/etc/catpanel/root.conf` for a steamapps outside `~/.steam/steam`, the shared Steam seed, cathook install, the system packages the old `start` installs); cut-over notes; old scripts stay until the user removes them.
 
 ## 6. Open questions for the user
 - Keep Node (default) or another stack?

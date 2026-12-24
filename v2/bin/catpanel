@@ -14,11 +14,13 @@ import { VERSION } from '../lib/version.js';
 import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
 import { legacyQueryResult } from '../lib/ipc.js';
 import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
-import { REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, ensureIpcd, networkMode, parseBots, parsePort, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
+import { DEFAULT_IPCD, REPO_ROOT, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, ensureIpcd, networkMode, parseBots, parsePort, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
 import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
 import { expandHome } from '../lib/paths.js';
+import { findExecutable } from '../lib/network.js';
+import { builtCathookLibrary, cathookBuildSteps, cathookSourceCandidates, describePull, findCathookSource, gitState, installCathook, pullFastForward, staleTargets, sudoInstallSteps, syncBuildCopy, writableDirectory } from '../lib/update.js';
 import { createInterface } from 'node:readline';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -35,6 +37,10 @@ commands:
                         sudoers rule (sudo asks for your password), links ~/.local/bin/catpanel, then runs preflight
                         (--yes takes the defaults; --accounts FILE, --network vpn|no-vpn|host, --port N, --bots 1,2,
                         --password-stdin, --no-root)
+  update                pull this repo and cathook (fast-forward only), build cathook (textmode, IPC) and install it
+                        into <cathook_root>/bin when it changed, rebuild catpanel-ipcd, reinstall the root helper if it
+                        changed, then run preflight (--plan shows every step and changes nothing; --no-pull, --no-cathook,
+                        --restart restarts a running panel, which stops its bots; --yes, --no-root)
   start                 start the daemon in the background (--foreground to stay attached); a real start first builds
                         catpanel-ipcd if needed and runs preflight for bots.autostart (--force skips both)
   stop                  stop the daemon and every bot it supervises
@@ -85,7 +91,7 @@ function parseArgs(argv) {
             if (!valued.has(name))
                 throw new UsageError(`unknown option ${name}`);
             options[name.replace(/^-+/, '')] = value;
-        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin'].includes(arg)) {
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin', '--plan', '--no-pull', '--no-cathook', '--restart', '--continued'].includes(arg)) {
             options[arg.replace(/^-+/, '')] = true;
         } else if (arg.startsWith('-')) {
             throw new UsageError(`unknown option ${arg}`);
@@ -527,6 +533,151 @@ async function setupLink(interactive) {
     return 'catpanel';
 }
 
+async function updateCathook(config, options, plan) {
+    const say = (line) => console.log(`cathook: ${line}`);
+    if (options['no-cathook']) {
+        say('skipped (--no-cathook)');
+        return true;
+    }
+    const source = findCathookSource(config);
+    if (!source) {
+        say(`no source tree with a CMakeLists.txt in ${cathookSourceCandidates(config).join(' or ')}; set paths.cathook_source`);
+        return plan;
+    }
+    if (options['no-pull'])
+        say(`${source}, not pulled (--no-pull)`);
+    else
+        say(`${source}: ${plan ? describePull(source) : pullFastForward(source, { submodules: true }).note}`);
+    const buildRoot = config.paths.cathook_build_dir;
+    const steps = cathookBuildSteps(buildRoot);
+    if (plan) {
+        const head = gitState(source).head;
+        say(head ? `would build commit ${head.slice(0, 7)} of ${source} (uncommitted changes left out) in its own copy ${path.join(buildRoot, 'src')}; ${source} itself is not touched` : `${source} has no commit to build`);
+        for (const step of steps)
+            say(`would run ${step.join(' ')}`);
+    } else {
+        const copy = syncBuildCopy(source, buildRoot);
+        say(copy.note);
+        if (!copy.ok)
+            return false;
+        if (!findExecutable('cmake')) {
+            say('cmake is not installed, so cathook cannot be built');
+            return false;
+        }
+        for (const step of steps) {
+            say(step.join(' '));
+            const result = spawnSync(step[0], step.slice(1), { stdio: ['ignore', 'inherit', 'inherit'] });
+            if (result.status !== 0) {
+                say(`${step.slice(0, 2).join(' ')} failed (${result.error ? result.error.message : `exit ${result.status}`}); nothing was installed`);
+                return false;
+            }
+        }
+    }
+    const library = builtCathookLibrary(buildRoot);
+    const bin = path.join(config.paths.cathook_root, 'bin');
+    if (!library) {
+        say(plan ? 'no build in that copy yet, so the first one builds everything' : `the build left no libcathook.so in ${path.join(buildRoot, 'build', 'bin')}; nothing was installed`);
+        return plan;
+    }
+    const stale = staleTargets(library, config.paths.cathook_root);
+    const names = stale.map((target) => path.basename(target)).join(', ');
+    const direct = writableDirectory(bin);
+    if (!stale.length) {
+        say(`${bin} already has ${plan ? 'the current build' : 'this build'}`);
+        return true;
+    }
+    if (plan) {
+        say(`would install ${library} as ${names} in ${bin}${direct ? '' : ' through sudo'} if the new build still differs`);
+        return true;
+    }
+    if (direct) {
+        installCathook(library, stale);
+        say(`installed ${library} as ${names} in ${bin}; bots load it at their next start`);
+        return true;
+    }
+    const commands = sudoInstallSteps(config.root_helper.sudo, library, stale);
+    console.log(`cathook: ${bin} is not writable for you; installing takes root, through sudo:`);
+    for (const command of commands)
+        console.log(`  ${command.join(' ')}`);
+    const allowed = !options['no-root'] && (options.yes || (process.stdin.isTTY && await confirm('Run these now? sudo may ask for your password', true)));
+    if (!allowed) {
+        say('not installed; run the commands above yourself');
+        return true;
+    }
+    for (const command of commands) {
+        const result = spawnSync(command[0], command.slice(1), { stdio: 'inherit' });
+        if (result.status !== 0) {
+            say(`${command.slice(1, 2).join(' ')} failed (exit ${result.status}); the commands after it did not run`);
+            return false;
+        }
+    }
+    say(`installed ${library} as ${names} in ${bin}`);
+    return true;
+}
+
+async function commandUpdate(options) {
+    if (options['dry-run'] || options['state-dir'])
+        throw new UsageError('update works on the real installation; it takes neither --dry-run nor --state-dir');
+    if (process.getuid() === 0)
+        throw new UsageError('run update as the user the bots run as, not as root; it calls sudo itself where it has to');
+    const plan = Boolean(options.plan);
+    const file = options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH;
+    const config = loadConfig({ file, required: Boolean(options.config) });
+    console.log(`catpanel update (${fs.existsSync(file) ? file : 'built-in defaults'})${plan ? ': plan only, nothing is changed' : ''}`);
+    if (options['no-pull'] || options.continued) {
+        console.log(`panel: ${options.continued ? 'pulled' : 'not pulled (--no-pull)'}`);
+    } else if (plan) {
+        console.log(`panel: ${REPO_ROOT}: ${describePull(REPO_ROOT)}`);
+    } else {
+        const result = pullFastForward(REPO_ROOT);
+        console.log(`panel: ${REPO_ROOT}: ${result.note}`);
+        if (result.pulled) {
+            console.log('panel: continuing with the new version of catpanel');
+            const child = spawnSync(process.execPath, [SELF, ...process.argv.slice(2), '--continued'], { stdio: 'inherit' });
+            return child.status ?? EXIT.error;
+        }
+    }
+    let ok = await updateCathook(config, options, plan);
+    if (plan) {
+        console.log(`IPC server: ${config.ipc.binary !== DEFAULT_IPCD ? `${config.ipc.binary} (ipc.binary is set; not built by catpanel)` : needsBuild() ? 'would rebuild catpanel-ipcd' : 'catpanel-ipcd is up to date'}`);
+        const needs = rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path));
+        let current = false;
+        try {
+            checkHelperFile(config.root_helper.path);
+            current = fs.readFileSync(config.root_helper.path).equals(fs.readFileSync(REPO_HELPER));
+        } catch {
+        }
+        console.log(`root helper: ${!needs.length ? 'not needed by this configuration' : current ? `${config.root_helper.path} matches the repository copy` : `would reinstall ${config.root_helper.path} through sudo (as setup does)`}`);
+    } else {
+        ok = ensureIpcd(config) && ok;
+        const rootOptions = { ...options, 'no-root': options['no-root'] || (!options.yes && !process.stdin.isTTY) };
+        ok = await setupRoot(config, rootOptions, !options.yes) && ok;
+    }
+    const daemon = daemonInfo(config);
+    if (daemon.pid) {
+        if (plan) {
+            console.log(`panel: running (pid ${daemon.pid}); ${options.restart ? 'would restart it, which stops its bots' : 'it keeps the old code until it is restarted (--restart)'}`);
+        } else if (options.restart) {
+            console.log('panel: restarting it, which stops its bots');
+            const base = { ...options, positional: [], force: false, foreground: false };
+            await commandStop(base);
+            const started = await commandStart(base);
+            return ok && started === EXIT.ok ? EXIT.ok : EXIT.error;
+        } else {
+            console.log(`panel: still running the old code (pid ${daemon.pid}); catpanel stop then catpanel start loads the new one (it stops the bots), or rerun update with --restart`);
+        }
+    }
+    if (!plan) {
+        const bots = config.bots.autostart.length ? config.bots.autostart : [1];
+        for (const botId of bots) {
+            const report = await runPreflight(config, { botId, mode: 'real', host: { repoHelper: REPO_HELPER } });
+            console.log(`preflight for ${report.bot}:`);
+            printPreflight(report, { problemsOnly: true });
+        }
+    }
+    return ok ? EXIT.ok : EXIT.error;
+}
+
 async function commandSetup(options) {
     if (options['dry-run'] || options['state-dir'])
         throw new UsageError('setup writes the real configuration; it takes neither --dry-run nor --state-dir');
@@ -866,6 +1017,7 @@ async function main(argv) {
     case 'dry-run': return commandDryRun(options);
     case 'preflight': return commandPreflight(options);
     case 'setup': return commandSetup(options);
+    case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);
     case 'ipc': return commandIpc(options);

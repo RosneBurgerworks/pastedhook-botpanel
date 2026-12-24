@@ -6,6 +6,8 @@
     "instances_dir": null,
     "user_home": null,
     "cathook_root": "/opt/cathook",
+    "cathook_source": null,
+    "cathook_build_dir": null,
     "accounts_file": "~/.config/catpanel/accounts.txt"
   },
   "web": {
