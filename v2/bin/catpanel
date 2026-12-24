@@ -20,6 +20,8 @@ import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
 import { expandHome } from '../lib/paths.js';
 import { findExecutable } from '../lib/network.js';
+import { CONFIRM_RESTART_ALL, parseBotSelection } from '../web/view.js';
+import { updateConfigFile } from '../lib/config.js';
 import { builtCathookLibrary, cathookBuildSteps, cathookSourceCandidates, describePull, findCathookSource, gitState, installCathook, pullFastForward, staleTargets, sudoInstallSteps, syncBuildCopy, writableDirectory } from '../lib/update.js';
 import { createInterface } from 'node:readline';
 
@@ -45,8 +47,11 @@ commands:
                         catpanel-ipcd if needed and runs preflight for bots.autostart (--force skips both)
   stop                  stop the daemon and every bot it supervises
   status                show the daemon and bot states (exit 3 when not running)
-  restart <bot>         start or restart a bot (b<N> or N)
-  terminate <bot>       stop a bot
+  restart <bots>        start or restart bots: b<N> or N, a range like 1-32 or b1-b32, a list like 1,4,7, or all
+                        (every bot slot); bots without an account line are skipped and named
+  terminate <bots>      stop bots (the same forms)
+  bots [N]              show the number of bot slots, or set it to N (b1 to bN, listed even when idle); saved to
+                        the config file, like the old panel's quota
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
   preflight             read-only checks before a real start of one bot (--bot N, default 1; exit 1 when one fails)
@@ -277,17 +282,62 @@ async function commandStop(options) {
 }
 
 async function commandBot(options, action) {
-    const name = options.positional[1];
-    if (!name)
-        throw new UsageError(`${action} needs a bot (b<N> or N)`);
+    const raw = options.positional.slice(1).join(',');
+    if (!raw)
+        throw new UsageError(`${action} needs bots: b5, 5, 1-32, 1,4,7 or all`);
+    const check = parseBotSelection(raw, { count: 200 });
+    if (check.error)
+        throw new UsageError(check.error);
     const { config } = resolve(options);
     const daemon = daemonInfo(config);
     if (!daemon.pid) {
         console.error('catpanel is not running');
         return EXIT.notRunning;
     }
-    const status = await api(daemon, 'POST', `/api/bot/${encodeURIComponent(name)}/${action}`);
-    console.log(options.json ? JSON.stringify(status, null, 2) : `${status.bot}: ${action} requested (state ${status.state})`);
+    if (/^\s*b?[0-9]{1,3}\s*$/.test(raw)) {
+        const status = await api(daemon, 'POST', `/api/bot/${encodeURIComponent(raw.trim())}/${action}`);
+        console.log(options.json ? JSON.stringify(status, null, 2) : `${status.bot}: ${action} requested (state ${status.state})`);
+        return EXIT.ok;
+    }
+    const result = action === 'restart'
+        ? await api(daemon, 'POST', '/api/bots/restart', { bots: raw, confirm: CONFIRM_RESTART_ALL })
+        : await api(daemon, 'POST', '/api/bots/terminate', { bots: raw });
+    if (options.json) {
+        console.log(JSON.stringify(result, null, 2));
+    } else if (action === 'restart') {
+        console.log(`restart requested: ${result.restarted.join(' ') || 'none'}`);
+        for (const entry of result.skipped)
+            console.log(`skipped ${entry.reason}`);
+    } else {
+        console.log(`stopping: ${result.stopping.join(' ') || 'none'}`);
+    }
+    return action === 'restart' && result.skipped.length && !result.restarted.length ? EXIT.error : EXIT.ok;
+}
+
+async function commandBots(options) {
+    const value = options.positional[1];
+    const { config, mode, configFile } = resolve(options);
+    const daemon = daemonInfo(config);
+    if (value === undefined) {
+        const current = daemon.pid ? await api(daemon, 'GET', '/api/bots/count') : { count: config.bots.count, accounts: null };
+        console.log(options.json ? JSON.stringify(current) : `bot slots: ${current.count}${current.accounts === null ? ' (from the config file; catpanel is not running)' : `, accounts: ${current.accounts}`}`);
+        return EXIT.ok;
+    }
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < 0 || count > 200)
+        throw new UsageError('bots needs a whole number from 0 to 200');
+    if (daemon.pid) {
+        const result = await api(daemon, 'POST', '/api/bots/count', { count });
+        console.log(`bot slots: ${result.count}${result.saved_to ? `, saved to ${result.saved_to}` : ' (not saved: no config file)'}`);
+        if (result.accounts < count)
+            console.log(`note: only ${result.accounts} account(s), so b${result.accounts + 1} to b${count} cannot start until accounts.txt has their lines`);
+        return EXIT.ok;
+    }
+    if (mode === 'dry')
+        throw new UsageError('bots N needs a running dry-run daemon (catpanel start --dry-run)');
+    const file = configFile ?? (options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH);
+    updateConfigFile(file, { bots: { count } });
+    console.log(`bot slots: ${count}, saved to ${file}; catpanel start lists them`);
     return EXIT.ok;
 }
 
@@ -701,7 +751,7 @@ async function commandSetup(options) {
     }
     const network = await setupAnswer(options.network, interactive, 'Network', networkMode(current.network) ?? 'vpn', parseNetwork);
     const port = await setupAnswer(options.port, interactive, 'Web port', fileConfig.web?.port ?? SETUP_PORT, parsePort);
-    const bots = await setupAnswer(options.bots, interactive, 'Bots that catpanel start starts (none, 1, or 1,2)', (fileConfig.bots?.autostart ?? [1]).join(',') || 'none', parseBots);
+    const bots = await setupAnswer(options.bots, interactive, 'Bots that catpanel start starts (none, 1, 1-32 or 1,4,7)', (fileConfig.bots?.autostart ?? [1]).join(',') || 'none', parseBots);
     const next = setupConfig(fileConfig, { accountsFile, network, port, bots });
     const config = validateConfig(next, { source: file });
     const changes = configChanges(fileConfig, next);
@@ -1020,6 +1070,7 @@ async function main(argv) {
     case 'dry-run': return commandDryRun(options);
     case 'preflight': return commandPreflight(options);
     case 'setup': return commandSetup(options);
+    case 'bots': return commandBots(options);
     case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);

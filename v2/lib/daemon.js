@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { createWeb, staticRoutes } from './web.js';
 import { readTail } from './log.js';
 import { IpcError, prepareCommand } from './ipc.js';
+import { readAccounts } from './accounts.js';
+import { updateConfigFile } from './config.js';
+import { CONFIRM_RESTART_ALL, parseBotSelection, selectionText } from '../web/view.js';
+
+const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
 
 const WEB_DIR = fileURLToPath(new URL('../web', import.meta.url));
 export const WEB_FILES = Object.freeze(['index.html', 'app.js', 'api.js', 'view.js', 'style.css']);
@@ -53,7 +58,13 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     let shuttingDown = null;
 
     const health = () => ({ ok: !shuttingDown, service: 'catpanel', version: VERSION, pid: process.pid, mode, uptime_seconds: Math.round((Date.now() - started) / 1000), bots: system.summary() });
-    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bots: [...system.runners.values()].map((bot) => bot.status()), displays: system.displays.status(), ipc: system.ipc.describe() });
+    let botCount = config.bots.count;
+    const ensureSlots = () => {
+        for (let botId = 1; botId <= botCount; ++botId)
+            system.runner(botId);
+    };
+    ensureSlots();
+    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bot_count: botCount, bots: [...system.runners.values()].sort((a, b) => a.botId - b.botId).map((bot) => bot.status()), displays: system.displays.status(), ipc: system.ipc.describe() });
 
     async function ipcView() {
         const owners = new Map();
@@ -82,6 +93,92 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     function parseBot(name) {
         const botId = botIdFromName(String(name)) ?? (/^[0-9]{1,3}$/.test(String(name)) ? Number.parseInt(name, 10) : null);
         return botId && botId >= 1 && botId <= 200 ? botId : null;
+    }
+
+    function accountCount() {
+        try {
+            return readAccounts(config.paths.accounts_file).length;
+        } catch {
+            return 0;
+        }
+    }
+
+    function noAccount(botId, accounts) {
+        return `no account for b${botId}: ${config.paths.accounts_file} has ${accounts} line(s), and b${botId} uses line ${botId}`;
+    }
+
+    function selected(body) {
+        const raw = Array.isArray(body?.bots) ? body.bots.join(',') : body?.bots;
+        const parsed = parseBotSelection(raw, { count: botCount });
+        return parsed.error ? { failure: { status: 400, body: { error: parsed.error } } } : { ids: parsed.ids };
+    }
+
+    function startSelection(body, action) {
+        if (shuttingDown)
+            return { status: 409, body: { error: 'daemon is shutting down' } };
+        const picked = selected(body);
+        if (picked.failure)
+            return picked.failure;
+        if (action === 'restart' && body.confirm !== CONFIRM_RESTART_ALL)
+            return { status: 400, body: { error: `restarting several bots needs confirm: "${CONFIRM_RESTART_ALL}"` } };
+        if (mode !== 'dry' && !config.bots.real_launch)
+            return { status: 409, body: { error: 'real launches are disabled (bots.real_launch is false)' } };
+        const accounts = accountCount();
+        const done = [];
+        const skipped = [];
+        for (const botId of picked.ids) {
+            if (botId > accounts) {
+                skipped.push({ bot: `b${botId}`, reason: noAccount(botId, accounts) });
+                continue;
+            }
+            const bot = system.runner(botId);
+            if (action === 'restart')
+                bot.restart('restart requested over the API');
+            else
+                bot.start('start requested over the API');
+            done.push(botId);
+        }
+        system.log.info(`${action} requested over the API for ${done.length ? selectionText(done) : 'no bot'}`, { skipped: skipped.length });
+        return { status: 202, body: { [action === 'restart' ? 'restarted' : 'started']: done.map((botId) => `b${botId}`), skipped } };
+    }
+
+    function terminateSelection(body) {
+        const picked = selected(body);
+        if (picked.failure)
+            return picked.failure;
+        const stopping = [];
+        for (const botId of picked.ids) {
+            const bot = system.runners.get(botId);
+            if (!bot)
+                continue;
+            bot.stop('terminate requested over the API');
+            stopping.push(`b${botId}`);
+        }
+        return { status: 202, body: { stopping } };
+    }
+
+    function setBotCount(body) {
+        const count = Number(body?.count);
+        if (!Number.isInteger(count) || count < 0 || count > 200)
+            return { status: 400, body: { error: 'count must be a whole number from 0 to 200' } };
+        botCount = count;
+        ensureSlots();
+        for (const [botId, bot] of [...system.runners]) {
+            if (botId <= botCount || system.drop(botId))
+                continue;
+            bot.stop('bot slot removed');
+            bot.waitFor((current) => RESTING.has(current.name), 120000).then(() => {
+                if (botId > botCount)
+                    system.drop(botId);
+            }, () => {});
+        }
+        let savedTo = null;
+        if (configFile && mode !== 'dry') {
+            updateConfigFile(configFile, { bots: { count } });
+            savedTo = configFile;
+        }
+        system.log.info(`bot slots set to ${count}`, { saved: Boolean(savedTo) });
+        return { body: { count, saved_to: savedTo, accounts: accountCount() } };
     }
 
     function botLog(name, lines) {
@@ -151,6 +248,11 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         { method: 'POST', path: /^\/api\/ipc\/exec_all$/, access: 'user', handler: (ctx) => ctx.body.confirm === 'exec-all' ? ipcSend(-1, ctx.body.cmd, 'exec_all') : { status: 400, body: { error: 'exec_all needs confirm: "exec-all"' } } },
         { method: 'GET', path: /^\/api\/bot\/([^/]+)\/log$/, access: 'user', handler: (ctx) => botLog(ctx.match[1], ctx.url.searchParams.get('lines')) },
         { method: 'POST', path: /^\/api\/bots\/stop_all$/, access: 'user', handler: (ctx) => stopAll(ctx.body) },
+        { method: 'GET', path: /^\/api\/bots\/count$/, access: 'user', handler: () => ({ body: { count: botCount, accounts: accountCount() } }) },
+        { method: 'POST', path: /^\/api\/bots\/count$/, access: 'user', handler: (ctx) => setBotCount(ctx.body) },
+        { method: 'POST', path: /^\/api\/bots\/start$/, access: 'user', handler: (ctx) => startSelection(ctx.body, 'start') },
+        { method: 'POST', path: /^\/api\/bots\/restart$/, access: 'user', handler: (ctx) => startSelection(ctx.body, 'restart') },
+        { method: 'POST', path: /^\/api\/bots\/terminate$/, access: 'user', handler: (ctx) => terminateSelection(ctx.body) },
         { method: 'GET', path: /^\/api\/events$/, access: 'user', handler: (ctx) => streamEvents(ctx) },
         ...staticRoutes(WEB_DIR, WEB_FILES),
         { method: 'POST', path: /^\/api\/ipc\/unlock$/, access: 'user', handler: async () => {
@@ -172,6 +274,8 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             return { status: 409, body: { error: 'daemon is shutting down' } };
         if (action === 'restart' && mode !== 'dry' && !config.bots.real_launch)
             return { status: 409, body: { error: 'real launches are disabled until the supervised first real run (bots.real_launch is false); use catpanel start --dry-run for fake bots' } };
+        if (action === 'restart' && botId > accountCount())
+            return { status: 409, body: { error: noAccount(botId, accountCount()) } };
         const bot = system.runner(botId);
         if (action === 'restart')
             bot.restart('restart requested over the API');

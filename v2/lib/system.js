@@ -48,6 +48,7 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
 
     const scheduler = new StartScheduler({
         concurrency: config.scheduler.steam_boot_concurrency,
+        maxStarting: config.scheduler.max_starting,
         bootDelayMs: config.scheduler.steam_boot_delay_seconds * 1000,
         waveDelayMs: config.scheduler.start_delay_seconds * 1000,
         onGrant: (botId, attempt) => runners.get(botId)?.dispatch({ type: 'slot_granted', attempt })
@@ -96,5 +97,14 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         return { total: runners.size, by_state: byState, start_queue: scheduler.describe() };
     }
 
-    return { config, mode, log, displays, rootctl, ipc, scheduler, runners, runner, stopAll, close, summary, pollIpc };
+    function drop(botId) {
+        const bot = runners.get(botId);
+        if (!bot || !RESTING.has(bot.state.name))
+            return false;
+        bot.close();
+        runners.delete(botId);
+        return true;
+    }
+
+    return { config, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc };
 }

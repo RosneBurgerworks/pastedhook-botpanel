@@ -1,8 +1,11 @@
 export const BOOTING = Object.freeze(['preparing', 'display', 'steam_starting']);
+export const STARTING = Object.freeze([...BOOTING, 'steam_ready', 'game_starting']);
 
 export class StartScheduler {
-    constructor({ concurrency = 1, bootDelayMs = 0, waveDelayMs = 0, onGrant = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, defer = queueMicrotask } = {}) {
+    constructor({ concurrency = 1, maxStarting = Infinity, bootDelayMs = 0, waveDelayMs = 0, onGrant = () => {}, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, defer = queueMicrotask } = {}) {
         this.concurrency = Math.max(1, concurrency);
+        this.maxStarting = Math.max(1, maxStarting);
+        this.starting = new Set();
         this.bootDelayMs = Math.max(0, bootDelayMs);
         this.waveDelayMs = Math.max(0, waveDelayMs);
         this.onGrant = onGrant;
@@ -36,6 +39,8 @@ export class StartScheduler {
             this.waiting.delete(botId);
         if (!BOOTING.includes(stateName))
             this.booting.delete(botId);
+        if (!STARTING.includes(stateName))
+            this.starting.delete(botId);
         this.schedule();
     }
 
@@ -50,7 +55,7 @@ export class StartScheduler {
     }
 
     nextGrantAt() {
-        if (!this.waiting.size || this.booting.size >= this.concurrency)
+        if (!this.waiting.size || this.booting.size >= this.concurrency || this.starting.size >= this.maxStarting)
             return null;
         const spaced = this.lastGrantAt === null ? -Infinity : this.lastGrantAt + this.bootDelayMs;
         if (this.booting.size === 0 && this.lastWaveAt !== null)
@@ -89,6 +94,7 @@ export class StartScheduler {
             this.lastBootAt.set(botId, now);
             this.waiting.delete(botId);
             this.booting.set(botId, now);
+            this.starting.add(botId);
             this.onGrant(botId, attempt);
         }
     }
@@ -97,8 +103,9 @@ export class StartScheduler {
         return {
             queued: this.order().map((botId) => `b${botId}`),
             booting: [...this.booting.keys()].sort((a, b) => a - b).map((botId) => `b${botId}`),
+            starting: [...this.starting].sort((a, b) => a - b).map((botId) => `b${botId}`),
             next_grant_at: this.wakeAt ? new Date(this.wakeAt).toISOString() : null,
-            limits: { steam_boot_concurrency: this.concurrency, steam_boot_delay_seconds: this.bootDelayMs / 1000, start_delay_seconds: this.waveDelayMs / 1000 }
+            limits: { max_starting: Number.isFinite(this.maxStarting) ? this.maxStarting : null, steam_boot_concurrency: this.concurrency, steam_boot_delay_seconds: this.bootDelayMs / 1000, start_delay_seconds: this.waveDelayMs / 1000 }
         };
     }
 

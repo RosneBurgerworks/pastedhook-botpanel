@@ -85,3 +85,43 @@ test('a second daemon on the same runtime dir refuses to start', async () => {
     await assert.rejects(runDaemon({ config, mode: 'real' }), /already running/);
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
+
+async function send(info, method, route, token, body) {
+    const response = await fetch(new URL(route, info.url), { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+}
+
+test('daemon: bot slots are listed while idle, ranges and all start them, bots without an account line are skipped, and shrinking the count drops idle rows', async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-daemon-slots-'));
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1, 2] });
+    const config = validateConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [], count: 3 } });
+    const daemon = await runDaemon({ config, mode: 'dry', extraEnv: environment.env });
+    const token = fs.readFileSync(runtimeFiles(config).token, 'utf8').trim();
+    const state = async () => (await send(daemon.info, 'GET', '/api/state', token)).body;
+    try {
+        const initial = await state();
+        assert.equal(initial.bot_count, 3);
+        assert.deepEqual(initial.bots.map((bot) => `${bot.bot}:${bot.state}`), ['b1:idle', 'b2:idle', 'b3:idle']);
+        assert.equal((await send(daemon.info, 'POST', '/api/bots/restart', token, { bots: 'all' })).status, 400, 'restart all needs its confirmation');
+        assert.equal((await send(daemon.info, 'POST', '/api/bots/start', token, { bots: '1-x' })).status, 400);
+        const single = await send(daemon.info, 'POST', '/api/bot/b3/restart', token, {});
+        assert.equal(single.status, 409);
+        assert.match(single.body.error, /no account for b3: .* has 2 line\(s\)/);
+        const started = await send(daemon.info, 'POST', '/api/bots/start', token, { bots: 'all' });
+        assert.equal(started.status, 202);
+        assert.deepEqual(started.body.started, ['b1', 'b2']);
+        assert.deepEqual(started.body.skipped.map((entry) => entry.bot), ['b3']);
+        await poll(async () => (await state()).bots.filter((bot) => bot.state === 'running').length === 2, 60000);
+        const stopping = await send(daemon.info, 'POST', '/api/bots/terminate', token, { bots: 'b1-b2' });
+        assert.deepEqual(stopping.body.stopping, ['b1', 'b2']);
+        await poll(async () => (await state()).bots.every((bot) => bot.state === 'idle'), 30000);
+        const shrunk = await send(daemon.info, 'POST', '/api/bots/count', token, { count: 1 });
+        assert.deepEqual(shrunk.body, { count: 1, saved_to: null, accounts: 2 });
+        assert.deepEqual((await state()).bots.map((bot) => bot.bot), ['b1']);
+        assert.equal((await send(daemon.info, 'POST', '/api/bots/count', token, { count: 201 })).status, 400);
+    } finally {
+        await send(daemon.info, 'POST', '/api/shutdown', token, {});
+        await daemon.done;
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});

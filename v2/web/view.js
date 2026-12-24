@@ -126,6 +126,45 @@ export function logLine(record) {
     return { level: ['debug', 'info', 'warn', 'error'].includes(level) ? level : 'info', text: `${time} ${level ?? ''} ${msg ?? ''}${details}`.trim() };
 }
 
+export const CONFIRM_RESTART_ALL = 'restart-all';
+export const MAX_BOT_ID = 200;
+
+export function parseBotSelection(text, { count = 0 } = {}) {
+    const value = String(text ?? '').trim().toLowerCase().replace(/\s*-\s*/g, '-');
+    if (!value)
+        return { error: 'give a bot, a range like 1-32, a list like 1,4,7, or all' };
+    if (value === 'all') {
+        if (!(count > 0))
+            return { error: 'all means every bot slot, and the number of bots is 0; set it first' };
+        return { ids: Array.from({ length: Math.min(count, MAX_BOT_ID) }, (_, index) => index + 1) };
+    }
+    const ids = new Set();
+    for (const part of value.split(/[\s,]+/).filter(Boolean)) {
+        const match = /^b?([0-9]{1,3})(?:-b?([0-9]{1,3}))?$/.exec(part);
+        if (!match)
+            return { error: `${part} is not a bot (b5 or 5) or a range (1-32)` };
+        const from = Number(match[1]);
+        const to = match[2] === undefined ? from : Number(match[2]);
+        if (from < 1 || to > MAX_BOT_ID || from > to)
+            return { error: `${part} is outside 1-${MAX_BOT_ID} or runs backwards` };
+        for (let id = from; id <= to; ++id)
+            ids.add(id);
+    }
+    return { ids: [...ids].sort((a, b) => a - b) };
+}
+
+export function selectionText(ids) {
+    const parts = [];
+    for (let index = 0; index < ids.length; ++index) {
+        let end = index;
+        while (end + 1 < ids.length && ids[end + 1] === ids[end] + 1)
+            ++end;
+        parts.push(end > index ? `b${ids[index]}-b${ids[end]}` : `b${ids[index]}`);
+        index = end;
+    }
+    return parts.join(', ');
+}
+
 export function parseBotId(text) {
     const match = /^\s*b?([0-9]{1,3})\s*$/.exec(String(text ?? ''));
     if (!match)

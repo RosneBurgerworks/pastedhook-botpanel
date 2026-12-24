@@ -92,7 +92,7 @@ test('stopping leaves the queue, any state outside booting frees the slot, and a
     scheduler.observe(2, 'idle');
     scheduler.observe(3, 'backoff');
     advance(0);
-    assert.deepEqual(scheduler.describe(), { queued: [], booting: [], next_grant_at: null, limits: { steam_boot_concurrency: 1, steam_boot_delay_seconds: 0, start_delay_seconds: 0 } });
+    assert.deepEqual(scheduler.describe(), { queued: [], booting: [], starting: [], next_grant_at: null, limits: { max_starting: null, steam_boot_concurrency: 1, steam_boot_delay_seconds: 0, start_delay_seconds: 0 } });
     scheduler.request(3, 2);
     advance(0);
     scheduler.observe(3, 'preparing');
@@ -137,4 +137,31 @@ test('the boot delay holds even when the only booting bot finishes before it run
     assert.equal(granted.length, 1, 'b2 still waits for the boot delay');
     advance(300);
     assert.deepEqual(granted.map((entry) => [entry.bot, entry.at]), [[3, 0], [2, 1000]]);
+});
+
+test('max_starting holds a slot from preparing until running, on top of the Steam boot limit', () => {
+    const start = 0;
+    let clock = start;
+    const timers = [];
+    const granted = [];
+    const scheduler = new StartScheduler({
+        concurrency: 5, maxStarting: 2, bootDelayMs: 0, waveDelayMs: 0, now: () => clock,
+        setTimer: (fn, ms) => { const timer = { fn, at: clock + ms }; timers.push(timer); return timer; },
+        clearTimer: () => {},
+        defer: (fn) => timers.push({ fn, at: clock }),
+        onGrant: (botId) => granted.push(botId)
+    });
+    const flush = () => { while (timers.length) timers.shift().fn(); };
+    for (const botId of [1, 2, 3])
+        scheduler.request(botId, 1);
+    flush();
+    assert.deepEqual(granted, [3, 2]);
+    scheduler.observe(3, 'steam_ready');
+    scheduler.observe(3, 'game_starting');
+    flush();
+    assert.deepEqual(granted, [3, 2], 'a bot past its Steam boot still holds a start slot');
+    scheduler.observe(3, 'running');
+    flush();
+    assert.deepEqual(granted, [3, 2, 1]);
+    assert.deepEqual(scheduler.describe().starting, ['b1', 'b2']);
 });

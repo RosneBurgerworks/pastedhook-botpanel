@@ -22,12 +22,14 @@
     "login_attempts_per_minute": 10
   },
   "bots": {
+    "count": 0,
     "autostart": [],
     "kill_grace_seconds": 8,
     "real_launch": false
   },
   "scheduler": {
     "start_delay_seconds": 30,
+    "max_starting": 3,
     "steam_boot_concurrency": 5,
     "steam_boot_delay_seconds": 3
   },

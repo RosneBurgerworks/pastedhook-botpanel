@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { V2_ROOT } from './dryrun.js';
 import { expandHome } from './paths.js';
+import { parseBotSelection } from '../web/view.js';
 
 export const REPO_ROOT = path.resolve(V2_ROOT, '..');
 export const REPO_HELPER = path.join(V2_ROOT, 'helper', 'catpanel-root');
@@ -36,14 +37,10 @@ export function parseBots(text) {
     const value = String(text).trim();
     if (value === '' || value === 'none')
         return [];
-    const bots = value.split(/[\s,]+/).map((part) => {
-        const match = /^b?([0-9]{1,3})$/.exec(part);
-        const botId = match ? Number.parseInt(match[1], 10) : NaN;
-        if (!(botId >= 1 && botId <= 200))
-            throw new Error(`bots must be numbers 1..200 (b<N> works too), not ${part}`);
-        return botId;
-    });
-    return [...new Set(bots)].sort((a, b) => a - b);
+    const parsed = parseBotSelection(value);
+    if (parsed.error)
+        throw new Error(parsed.error);
+    return parsed.ids;
 }
 
 export function parsePort(text) {
@@ -63,13 +60,13 @@ export function setupConfig(fileConfig, { accountsFile, network, port, bots }) {
     set('paths', { accounts_file: accountsFile });
     set('network', { isolate: NETWORK_MODES[network].isolate, require_vpn: NETWORK_MODES[network].require_vpn });
     set('web', { port });
-    set('bots', { autostart: bots, real_launch: true });
+    set('bots', { autostart: bots, real_launch: true, count: Math.max(Number(fileConfig.bots?.count ?? 0), ...bots, 0) });
     return next;
 }
 
 export function configChanges(before, after) {
     const changes = [];
-    for (const [section, keys] of Object.entries({ paths: ['accounts_file'], network: ['isolate', 'require_vpn'], web: ['port'], bots: ['autostart', 'real_launch'] })) {
+    for (const [section, keys] of Object.entries({ paths: ['accounts_file'], network: ['isolate', 'require_vpn'], web: ['port'], bots: ['autostart', 'real_launch', 'count'] })) {
         for (const key of keys) {
             const old = before[section]?.[key];
             const value = after[section]?.[key];

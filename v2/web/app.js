@@ -1,5 +1,5 @@
 import * as api from './api.js';
-import { CONFIRM_EXEC_ALL, CONFIRM_STOP_ALL, botRows, confirmed, logLine, parseBotId, summaryText } from './view.js';
+import { CONFIRM_EXEC_ALL, CONFIRM_RESTART_ALL, CONFIRM_STOP_ALL, botRows, confirmed, logLine, parseBotSelection, selectionText, summaryText } from './view.js';
 
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -90,8 +90,22 @@ function updateRow(entry, row) {
     entry.tr.classList.toggle('selected', selected === row.bot);
 }
 
+function startResult(result, verb) {
+    const done = result[verb] ?? [];
+    const ids = done.map((name) => Number(name.slice(1)));
+    const skipped = result.skipped ?? [];
+    const parts = [];
+    if (ids.length)
+        parts.push(`${selectionText(ids)}: ${verb === 'restarted' ? 'restart' : 'start'} requested`);
+    if (skipped.length)
+        parts.push(`${skipped.length} skipped: ${skipped[0].reason}${skipped.length > 1 ? ' (and the same for the others)' : ''}`);
+    say(parts.join('; ') || 'nothing to start', skipped.length ? 'error' : 'info');
+}
+
 function render() {
     $('summary').textContent = summaryText(state);
+    if (document.activeElement !== $('bot-count'))
+        $('bot-count').value = String(state.bot_count ?? 0);
     const rows = botRows(state, Date.now());
     const body = $('bots-body');
     const seen = new Set();
@@ -251,14 +265,41 @@ function wire() {
         await api.logout().catch(() => {});
         showLogin('Logged out.');
     });
-    $('start-form').addEventListener('submit', (event) => {
+    $('start-form').addEventListener('submit', async (event) => {
         event.preventDefault();
-        const id = parseBotId($('start-id').value);
-        if (!id) {
-            say('Give a bot number from 1 to 200.', 'error');
+        const picked = parseBotSelection($('start-id').value, { count: state?.bot_count ?? 0 });
+        if (picked.error) {
+            say(picked.error, 'error');
             return;
         }
-        guarded(() => api.startBot(`b${id}`), `b${id}: start requested`);
+        const result = await guarded(() => api.startBots(picked.ids));
+        if (result)
+            startResult(result, 'started');
+    });
+    $('count-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const count = Number($('bot-count').value.trim());
+        if (!Number.isInteger(count) || count < 0 || count > 200) {
+            say('The number of bots is a whole number from 0 to 200.', 'error');
+            return;
+        }
+        const result = await guarded(() => api.setBotCount(count));
+        if (result) {
+            $('bot-count').blur();
+            say(`${count} bot slot(s)${result.saved_to ? `, saved to ${result.saved_to}` : ''}${result.accounts < count ? `; only ${result.accounts} account(s), so b${result.accounts + 1} and up cannot start` : ''}`, result.accounts < count ? 'error' : 'info');
+        }
+    });
+    $('start-all').addEventListener('click', async () => {
+        const result = await guarded(() => api.startBots('all'));
+        if (result)
+            startResult(result, 'started');
+    });
+    $('restart-all').addEventListener('click', async () => {
+        if (!await confirmDialog('Restart every bot slot? Running bots are stopped first.', CONFIRM_RESTART_ALL))
+            return;
+        const result = await guarded(() => api.restartBots('all'));
+        if (result)
+            startResult(result, 'restarted');
     });
     $('stop-all').addEventListener('click', async () => {
         if (await confirmDialog('Stop every bot?', CONFIRM_STOP_ALL))

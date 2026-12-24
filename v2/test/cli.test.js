@@ -209,7 +209,7 @@ test('catpanel setup --yes writes the config, makes the accounts file private, s
     assert.equal(first.code, 0, first.stderr + first.stdout);
     const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
     assert.deepEqual(written.network, { isolate: true, require_vpn: false });
-    assert.deepEqual(written.bots, { autostart: [1, 2], real_launch: true });
+    assert.deepEqual(written.bots, { autostart: [1, 2], real_launch: true, count: 2 });
     assert.equal(written.web.port, 7656);
     assert.equal(written.paths.accounts_file, w.accounts);
     assert.deepEqual(written.log, { debug: true }, 'keys setup does not manage are kept');
@@ -250,5 +250,20 @@ test('a real catpanel start runs preflight first and refuses to start when a che
     assert.equal(preflight.code, 1);
     assert.equal(JSON.parse(preflight.stdout).checks.find((entry) => entry.check === 'real_launch').status, 'fail');
     assert.equal(w.run('', 'preflight', '--bot', '0').code, 2);
+    fs.rmSync(w.dir, { recursive: true, force: true });
+});
+
+test('catpanel bots N saves the bot slot count to the config file while the panel is not running', () => {
+    const w = setupWorld();
+    fs.writeFileSync(w.configFile, JSON.stringify({ paths: { state_dir: path.join(w.dir, 'state') }, log: { debug: true } }));
+    const set = w.run('', 'bots', '32');
+    assert.equal(set.code, 0, set.stderr);
+    assert.match(set.stdout, /bot slots: 32, saved to /);
+    const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
+    assert.equal(written.bots.count, 32);
+    assert.deepEqual(written.log, { debug: true }, 'other keys are kept');
+    assert.match(w.run('', 'bots').stdout, /bot slots: 32 \(from the config file/);
+    assert.equal(w.run('', 'bots', '201').code, 2);
+    assert.equal(w.run('', 'restart', '1-x').code, 2);
     fs.rmSync(w.dir, { recursive: true, force: true });
 });

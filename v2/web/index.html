@@ -27,11 +27,18 @@
 
   <section id="fleet" hidden>
     <div class="toolbar">
+      <form id="count-form">
+        <label for="bot-count">Bots</label>
+        <input id="bot-count" inputmode="numeric" size="4" autocomplete="off" title="Number of bot slots, b1 to bN">
+        <button type="submit">Set</button>
+      </form>
       <form id="start-form">
-        <label for="start-id">Bot</label>
-        <input id="start-id" inputmode="numeric" placeholder="b1" size="5" autocomplete="off">
+        <label for="start-id">Start</label>
+        <input id="start-id" placeholder="b1, 1-32 or all" size="13" autocomplete="off">
         <button type="submit">Start</button>
       </form>
+      <button id="start-all" type="button">Start all</button>
+      <button id="restart-all" type="button" class="danger">Restart all…</button>
       <form id="exec-all-form">
         <label for="exec-all-cmd">Command for every bot</label>
         <input id="exec-all-cmd" placeholder="say hello" autocomplete="off" maxlength="4047">
@@ -50,7 +57,7 @@
         </thead>
         <tbody id="bots-body"></tbody>
       </table>
-      <p id="empty" class="muted">No bots yet. Start one with its number, or list them in bots.autostart.</p>
+      <p id="empty" class="muted">No bots yet. Set the number of bots above (b1 to bN), or start one or a range like 1-32.</p>
     </div>
 
     <section id="detail" hidden>

@@ -21,6 +21,16 @@ Preflight on this machine, read-only, before setup: FAIL real_launch, web_passwo
 
 Firejail and log watcher (measured before the prep, PHASE7.md 1): firejail 0.9.82.2 passes the caller's environment into the sandbox, so the credential handover works; SIGTERM to the session jail's process group empties the sandbox and SIGTERM to a `--join` group stops only the joined command, so v2 needs no `firejail --shutdown`; `firejail.config` has `network yes` and `restricted-network` off. v2's Steam classifier on yesterday's real b1 logs: logon OK once in `connection_log.txt`, `System startup time:` once in `console_log.txt`, no fatal pattern, 9 s from bootstrap to ready.
 
+## Parity with the old panel, part A: many bots (2026-12-24)
+
+After `bot 5` started only b5, the user asked for everything the old panel has; `PARITY.md` lists every old feature as ported, missing (with its phase) or dropped. Part A:
+
+- `bots.count`, the old quota: slots b1 to bN listed even while idle, set from the UI's Bots field (`POST /api/bots/count`) or `catpanel bots N`, and saved to the config file (`updateConfigFile` in `lib/config.js`; not saved in dry-run mode). Shrinking it stops the bots above the count and drops their rows once they rest.
+- Selections (`parseBotSelection` in `web/view.js`, shared by the UI, the CLI, setup and the daemon): `b5`, `5`, `1-32`, `b1-b32`, `1,4,7`, `all` (every slot). `POST /api/bots/start` starts the resting bots of a selection; `POST /api/bots/restart` restarts them and needs `confirm: "restart-all"`; `POST /api/bots/terminate` stops them. Every start, also of a single bot, is refused up front for a bot whose account line does not exist (`no account for bN: ... has K line(s), and bN uses line N`).
+- UI: Bots field, a start box that takes selections, Start all, Restart all with a typed confirmation. Checked in the browser against a dry-run panel: 3 slots listed, `1-2` started b1 and named b2 as skipped for want of an account.
+- `scheduler.max_starting` (3, the old max concurrent bots): a bot holds a start slot from `preparing` until `running`, on top of the Steam boot slots.
+- Tests: selections (`test/view.test.js`), the start limit (`test/scheduler.test.js`), a dry-run daemon with 3 slots and 2 accounts (`test/daemon.test.js`), `catpanel bots N` writing the config (`test/cli.test.js`).
+
 ## Multi-bot prep: the start scheduler (2026-12-24)
 
 Until now every start went straight to `preparing`, so starting many bots would have booted that many Steam clients at once; the three `scheduler.*` keys existed but nothing read them. The old panel's `botmanager.js` kept a start lane: bots waiting to boot, ordered by their last Steam boot (never booted first) and then by higher bot id, granted while fewer than `steam_boot_concurrency` were booting, with `steam_boot_delay` between grants and `start_delay` (`CAT_BOT_START_DELAY_SECONDS`, 30) before a new wave.

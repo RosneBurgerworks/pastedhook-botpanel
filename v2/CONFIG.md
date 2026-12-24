@@ -24,10 +24,12 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `web.allowed_hosts` | string[] | `[]` |  | Extra Host names (with or without :port) the panel answers to, for access through a LAN name or address. Loopback names and the bind address are always allowed; any other Host gets 421, which blocks DNS rebinding. |
 | `web.secure_cookies` | boolean | `false` |  | Mark the session cookie Secure. Turn on only behind an HTTPS proxy: browsers drop Secure cookies over plain http. |
 | `web.login_attempts_per_minute` | integer | `10` |  | Failed logins allowed per client address per minute (three times this in total) before 429. The old panel allowed 10 per address. |
+| `bots.count` | integer | `0` |  | Number of bot slots, b1 to bN: the panel lists them even while idle, and "all" means them (the old panel's quota). Set from the UI or with catpanel bots N, which save it here. |
 | `bots.autostart` | integer[] | `[]` |  | Bot ids the daemon starts on launch. |
 | `bots.kill_grace_seconds` | integer | `8` | CAT_RUNTIME_KILL_GRACE_SECONDS | Seconds between SIGTERM and SIGKILL when stopping a bot's processes. |
 | `bots.real_launch` | boolean | `false` |  | Allow launching real Steam and TF2. Off until the first supervised one-bot run (phase 7); dry-run launches are always allowed. |
 | `scheduler.start_delay_seconds` | integer | `30` | CAT_BOT_START_DELAY_SECONDS | A new start wave (a Steam boot granted while no bot is booting) waits this long after the previous wave began, as the old panel's start lane did. A started or restarted bot waits in state queued until the scheduler grants it a boot slot. |
+| `scheduler.max_starting` | integer | `3` |  | How many bots may be starting at once, from preparing until running (the old panel's max concurrent bots, 3). Steam boots are limited further by steam_boot_concurrency. |
 | `scheduler.steam_boot_concurrency` | integer | `5` | CAT_STEAM_BOOT_CONCURRENCY | How many bots may be booting Steam at once: from preparing until steam_ready, a failure or a stop. |
 | `scheduler.steam_boot_delay_seconds` | integer | `3` | CAT_STEAM_BOOT_DELAY_SECONDS | Least time between two Steam boot grants. Queued bots go in order of their last boot, longest ago first, and higher bot ids first among equals (the old start lane order). |
 | `restart.max_failures` | integer | `8` | CAT_AUTO_RESTART_MAX_FAILURES | Failures allowed inside restart.window_seconds before the bot is paused and needs a manual restart. |

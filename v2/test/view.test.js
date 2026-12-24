@@ -93,3 +93,22 @@ test('view: the UI renders data only through textContent: no HTML sinks, eval or
         }
     }
 });
+
+test('bot selections: single bots, ranges with or without b, lists, all, and clear errors', async () => {
+    const { parseBotSelection, selectionText } = await import('../web/view.js');
+    assert.deepEqual(parseBotSelection('5').ids, [5]);
+    assert.deepEqual(parseBotSelection(' b5 ').ids, [5]);
+    assert.deepEqual(parseBotSelection('1-4').ids, [1, 2, 3, 4]);
+    assert.deepEqual(parseBotSelection('b1 - b3').ids, [1, 2, 3]);
+    assert.deepEqual(parseBotSelection('7, 1-2 4').ids, [1, 2, 4, 7]);
+    assert.equal(parseBotSelection('1-32').ids.length, 32);
+    assert.deepEqual(parseBotSelection('all', { count: 3 }).ids, [1, 2, 3]);
+    assert.match(parseBotSelection('all').error, /number of bots is 0/);
+    assert.match(parseBotSelection('').error, /give a bot/);
+    assert.match(parseBotSelection('0').error, /outside 1-200/);
+    assert.match(parseBotSelection('5-2').error, /backwards/);
+    assert.match(parseBotSelection('201').error, /outside/);
+    assert.match(parseBotSelection('b1;id').error, /is not a bot/);
+    assert.equal(selectionText([1, 2, 3, 5, 7, 8]), 'b1-b3, b5, b7-b8');
+    assert.equal(selectionText([4]), 'b4');
+});
