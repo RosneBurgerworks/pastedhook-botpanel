@@ -125,6 +125,8 @@
     "textmode": true,
     "launch_mode": "direct",
     "binary": "./tf_linux64",
+    "line_buffered": true,
+    "line_buffer_library": null,
     "window_options": null,
     "fps_max": 30,
     "low_priority": true,

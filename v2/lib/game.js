@@ -108,6 +108,20 @@ export function gameLaunchPath(config, { botHome, jailHome, overlayReady }) {
     return { host, jail: jailPath(host, botHome, jailHome) };
 }
 
+export const LINE_BUFFER_CANDIDATES = Object.freeze([
+    '/usr/lib/coreutils/libstdbuf.so',
+    '/usr/libexec/coreutils/libstdbuf.so',
+    '/usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so',
+    '/usr/lib64/coreutils/libstdbuf.so'
+]);
+
+export function lineBufferLibrary(config, exists = fs.existsSync) {
+    if (!config.game.line_buffered)
+        return null;
+    const candidates = config.game.line_buffer_library ? [config.game.line_buffer_library] : LINE_BUFFER_CANDIDATES;
+    return candidates.find((candidate) => exists(candidate)) ?? null;
+}
+
 export function tf2Preload(stagedJailPath, extraPreload = []) {
     const extras = extraPreload.filter((entry) => entry && path.basename(entry) !== 'libcatsteamtxtmode.so');
     return [stagedJailPath, ...extras].filter(Boolean).join(':');
@@ -140,6 +154,7 @@ export function tf2Environment(config, context) {
         'DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/cat-disabled-dbus"',
         'DONT_BREAK_ON_ASSERT=1',
         `LD_PRELOAD=${quoted(context.preload)}`,
+        ...(context.lineBuffered ? ['_STDBUF_O=L', '_STDBUF_E=L'] : []),
         `DISPLAY=${shellWord(context.display)}`,
         `XAUTHORITY=${quoted(context.xauthority || '')}`,
         'PULSE_SERVER="unix:/tmp/pulse.sock"'

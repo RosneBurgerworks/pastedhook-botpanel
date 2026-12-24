@@ -134,3 +134,24 @@ for (const scenario of fixture.scenarios) {
 test('assertNoSecretInArgv refuses an argv that carries the password', () => {
     assert.throws(() => assertNoSecretInArgv(['steam', '-login', 'someone', 'Hunter2-made-up'], 'Hunter2-made-up'), /contains the Steam password/);
 });
+
+test('line buffering: libstdbuf.so comes after the staged cathook library in TF2\'s LD_PRELOAD, with _STDBUF_O and _STDBUF_E set to L', async () => {
+    const { lineBufferLibrary, LINE_BUFFER_CANDIDATES } = await import('../lib/game.js');
+    const config = validateConfig({});
+    const only = (file) => (candidate) => candidate === file;
+    assert.equal(lineBufferLibrary(config, only(LINE_BUFFER_CANDIDATES[2])), LINE_BUFFER_CANDIDATES[2], 'the first existing candidate');
+    assert.equal(lineBufferLibrary(config, () => false), null);
+    assert.equal(lineBufferLibrary(validateConfig({ game: { line_buffered: false } }), () => true), null);
+    assert.equal(lineBufferLibrary(validateConfig({ game: { line_buffer_library: '/opt/x/libstdbuf.so' } }), only('/opt/x/libstdbuf.so')), '/opt/x/libstdbuf.so');
+    assert.equal(lineBufferLibrary(validateConfig({ game: { line_buffer_library: '/opt/x/libstdbuf.so' } }), only(LINE_BUFFER_CANDIDATES[0])), null, 'a configured library is not swapped for a candidate');
+    const context = { botId: 1, name: 'b1', gamePath: '/home/u/pup_tf2', runtimeScript: null, steamid32: '', display: ':101', xauthority: '', lavapipePresent: false };
+    const preload = tf2Preload('/home/u/.glABCDEF', ['/usr/lib/coreutils/libstdbuf.so']);
+    assert.equal(preload, '/home/u/.glABCDEF:/usr/lib/coreutils/libstdbuf.so');
+    const script = tf2Script(config, { ...context, preload, lineBuffered: true });
+    const at = (text) => script.indexOf(text);
+    assert.ok(at('LD_PRELOAD="/home/u/.glABCDEF:/usr/lib/coreutils/libstdbuf.so"') > 0);
+    assert.ok(at(' _STDBUF_O=L ') > at('LD_PRELOAD=') && at(' _STDBUF_E=L ') > at('LD_PRELOAD='));
+    assert.ok(at(' _STDBUF_E=L ') < at(' ./tf_linux64 '), 'set for TF2 itself');
+    assert.ok(!/\bstdbuf\b/.test(script.replaceAll('libstdbuf.so', '')), 'no stdbuf process in between');
+    assert.ok(!tf2Script(config, { ...context, preload: '/home/u/.glABCDEF' }).includes('_STDBUF_'));
+});

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { readAccounts, accountForBot } from './accounts.js';
 import { readAuthFile } from './auth.js';
 import { pidAlive, displayPlan } from './display.js';
-import { cathookLibraryCandidates, resolveCathookLibrary } from './game.js';
+import { cathookLibraryCandidates, resolveCathookLibrary, lineBufferLibrary, LINE_BUFFER_CANDIDATES } from './game.js';
 import { tf2InstallReady, LEGACY_IPC_SEGMENT, STEAM_SDK64_SOURCES } from './home.js';
 import { findExecutable, resolveUplink } from './network.js';
 import { botName } from './paths.js';
@@ -251,6 +251,11 @@ export async function runPreflight(config, { botId = 1, mode = 'real', host = {}
     add('tf2', tf2.result);
     const library = resolveCathookLibrary(config);
     add('cathook', library ? ['ok', library] : ['fail', `none of ${cathookLibraryCandidates(config).join(', ')} exists`]);
+    const lineBuffer = lineBufferLibrary(config);
+    if (!config.game.line_buffered)
+        add('game_log', ['ok', 'game.line_buffered is off: TF2 output reaches the game log in 4 KiB blocks']);
+    else
+        add('game_log', lineBuffer ? ['ok', `TF2 output is line-buffered through ${lineBuffer}`] : ['warn', `no libstdbuf.so (${config.game.line_buffer_library ?? LINE_BUFFER_CANDIDATES.join(', ')}); TF2 output will reach the game log in 4 KiB blocks`]);
     add('network', await networkCheck(config, botId, system));
     const needs = rootHelperNeeds(config, tf2.visible);
     add('root_helper', rootHelperCheck(config, needs, mode, system));

@@ -92,6 +92,8 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `game.textmode` | boolean | `true` | CAT_TEXTMODE_GAME | Textmode TF2: software Mesa, mimalloc tuning, -noshaderapi -nomouse -particles 0, textmode cathook library. |
 | `game.launch_mode` | direct | `"direct"` | CAT_TF2_LAUNCH_MODE | direct: TF2 is started inside the Steam jail with firejail --join. The old steam mode (-applaunch 440 with localconfig.vdf launch options) is not ported. |
 | `game.binary` | string | `"./tf_linux64"` |  | TF2 executable, relative to the TF2 directory. |
+| `game.line_buffered` | boolean | `true` |  | Line-buffer TF2's stdout and stderr the way stdbuf -oL -eL does, by adding game.line_buffer_library to TF2's LD_PRELOAD after the staged cathook library and setting _STDBUF_O=L and _STDBUF_E=L. Without it glibc writes TF2's output into <bot>.game.log in 4 KiB blocks, so recent lines show up late or, when TF2 is killed, never. stdbuf itself is not run, so cathook is never preloaded into it. |
+| `game.line_buffer_library` | path | derived |  | libstdbuf.so from coreutils. Default: the first that exists of /usr/lib/coreutils/libstdbuf.so (Arch), /usr/libexec/coreutils/libstdbuf.so (Fedora), /usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so (Debian, Ubuntu) and /usr/lib64/coreutils/libstdbuf.so; when none is found, TF2 output stays block-buffered and every start logs a warning. |
 | `game.window_options` | string | derived | CAT_GAME_WINDOW_OPTIONS | TF2 window arguments. Default -gl -silent -sw -w 640 -h 480, or -gl -sw -w 1280 -h 720 when visible. |
 | `game.fps_max` | integer | `30` | CAT_GAME_FPS_MAX | TF2 +fps_max; 0 removes the cap. |
 | `game.low_priority` | boolean | `true` | CAT_GAME_LOW_PRIORITY | Pass -low to TF2. |

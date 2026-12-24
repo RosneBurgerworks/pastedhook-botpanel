@@ -8,7 +8,7 @@ import { prepareBotHome, tf2InstallReady } from './home.js';
 import { resolveUplink } from './network.js';
 import { steamSessionCommand, gameJoinCommand, jailPath, assertNoSecretInArgv } from './jail.js';
 import { steamSessionSpec, steamPreloadValue, txtmodeLibraryCandidates, createSteamProgress, STEAM_LOG_FILES } from './steam.js';
-import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLibraryCandidates, stagePreload, GAME_STARTUP_FATAL_PATTERNS } from './game.js';
+import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLibraryCandidates, stagePreload, lineBufferLibrary, LINE_BUFFER_CANDIDATES, GAME_STARTUP_FATAL_PATTERNS } from './game.js';
 import { createRawLog } from './log.js';
 import { lineSplitter, tailFiles } from './tail.js';
 import { botName } from './paths.js';
@@ -349,13 +349,17 @@ export class BotRunner extends EventEmitter {
             throw new Error(`no tf_linux64 in ${launch.host}`);
         const staged = stagePreload({ source: library, home: this.home.home });
         this.stagedPreload = staged.path;
+        const lineBuffer = lineBufferLibrary(this.config);
+        if (this.config.game.line_buffered && !lineBuffer)
+            this.logger.warn(`game.line_buffered: no libstdbuf.so (${this.config.game.line_buffer_library ?? LINE_BUFFER_CANDIDATES.join(', ')}); TF2 output reaches the log in 4 KiB blocks`);
         const script = tf2Script(this.config, {
             botId: this.botId,
             name: this.name,
             gamePath: launch.jail,
             runtimeScript: this.home.runtimeScript ? jailPath(this.home.runtimeScript, this.home.home, jailHome) : null,
             steamid32: steamid32 ?? '',
-            preload: tf2Preload(jailPath(staged.path, this.home.home, jailHome), this.config.steam.extra_preload),
+            preload: tf2Preload(jailPath(staged.path, this.home.home, jailHome), [...this.config.steam.extra_preload, ...(lineBuffer ? [lineBuffer] : [])]),
+            lineBuffered: Boolean(lineBuffer),
             display: this.display,
             xauthority: '',
             lavapipePresent: fs.existsSync(this.config.game.lavapipe_icd)

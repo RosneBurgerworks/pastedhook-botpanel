@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { validateConfig, mergeConfig } from './config.js';
 import { createBotSystem } from './system.js';
 import { pidAlive } from './display.js';
+import { lineBufferLibrary } from './game.js';
 
 export const V2_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const FAKE_DIR = path.join(V2_ROOT, 'test', 'fake');
@@ -152,6 +153,7 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         steam_got_password_and_cleared_env: fileIncludes(status.logs.steam, 'credential env cleared, hardware env absent, password received'),
         tf2_saw_staged_preload_without_hardware_env: fileIncludes(status.logs.game, 'exists=yes, hardware env absent'),
         steam_ready_line_seen: fileIncludes(status.logs.steam, 'System startup time:'),
+        tf2_output_line_buffered_as_configured: fileIncludes(status.logs.game, `stdout line-buffered=${lineBufferLibrary(config) ? 'yes' : 'no'}`),
         root_helper_calls_recorded: JSON.stringify(system.rootctl.calls.map((argv) => argv.slice(3))) === JSON.stringify([['netns-up', String(botId), DRY_RUN_UPLINK], ['netns-down', String(botId), DRY_RUN_UPLINK]]),
         display_socket_removed: !fs.existsSync(displaySocket),
         staged_preload_removed: !fs.readdirSync(path.join(config.paths.instances_dir, bot.name)).some((entry) => /^\.gl.{6}$/.test(entry)),
