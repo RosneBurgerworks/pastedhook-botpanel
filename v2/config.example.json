@@ -125,6 +125,7 @@
     "textmode": true,
     "launch_mode": "direct",
     "binary": "./tf_linux64",
+    "console_log": true,
     "line_buffered": true,
     "line_buffer_library": null,
     "window_options": null,

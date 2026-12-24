@@ -39,6 +39,7 @@ export class BotRunner extends EventEmitter {
         this.home = null;
         this.account = null;
         this.uplink = null;
+        this.consoleTailer = null;
         this.stagedPreload = null;
         this.tailer = null;
         this.raw = {
@@ -347,6 +348,12 @@ export class BotRunner extends EventEmitter {
         const launch = gameLaunchPath(this.config, { botHome: this.home.home, jailHome, overlayReady: this.home.overlayReady });
         if (!fs.existsSync(path.join(launch.host, 'tf_linux64')))
             throw new Error(`no tf_linux64 in ${launch.host}`);
+        const consoleFile = this.config.game.console_log && this.config.game.tf2_overlay && this.home.overlayReady ? path.join(launch.host, 'tf', 'console.log') : null;
+        if (consoleFile) {
+            if (fs.lstatSync(consoleFile, { throwIfNoEntry: false })?.isSymbolicLink())
+                fs.unlinkSync(consoleFile);
+            fs.writeFileSync(consoleFile, '');
+        }
         const staged = stagePreload({ source: library, home: this.home.home });
         this.stagedPreload = staged.path;
         const lineBuffer = lineBufferLibrary(this.config);
@@ -360,6 +367,7 @@ export class BotRunner extends EventEmitter {
             steamid32: steamid32 ?? '',
             preload: tf2Preload(jailPath(staged.path, this.home.home, jailHome), [...this.config.steam.extra_preload, ...(lineBuffer ? [lineBuffer] : [])]),
             lineBuffered: Boolean(lineBuffer),
+            consoleLog: Boolean(consoleFile),
             display: this.display,
             xauthority: '',
             lavapipePresent: fs.existsSync(this.config.game.lavapipe_icd)
@@ -374,6 +382,8 @@ export class BotRunner extends EventEmitter {
         });
         this.children.game = child;
         this.gameKey = `${attempt}:${child.pid}`;
+        this.consoleTailer?.stop();
+        this.consoleTailer = consoleFile ? tailFiles([consoleFile], (line) => this.raw.game.write(`console: ${this.maskSecrets(line)}\n`), { intervalMs: 250, fromStart: true }) : null;
         this.gameAttempt = attempt;
         child.on('error', (error) => this.logger.error(`TF2 spawn error: ${error.message}`));
         child.on('exit', (code, signal) => {
@@ -406,6 +416,8 @@ export class BotRunner extends EventEmitter {
     async release() {
         this.tailer?.stop();
         this.tailer = null;
+        this.consoleTailer?.stop();
+        this.consoleTailer = null;
         if (this.stagedPreload) {
             fs.rmSync(this.stagedPreload, { force: true });
             this.stagedPreload = null;

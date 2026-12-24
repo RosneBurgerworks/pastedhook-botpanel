@@ -147,3 +147,16 @@ test('bot home: ~/.steam/sdk64 is a copy of the seed\'s linux64, made once and r
     assert.ok(fs.lstatSync(sdk64).isDirectory());
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('TF2 overlay: a console.log in the shared tf/ is never linked, so -condebug writes only into the bot\'s own overlay', () => {
+    const { dir, tf2, config } = world();
+    fs.writeFileSync(path.join(tf2, 'tf/console.log'), 'the desktop TF2 console\n');
+    const result = prepareBotHome(config, 1);
+    const consoleLog = path.join(result.home, 'pup_tf2/tf/console.log');
+    assert.equal(fs.lstatSync(consoleLog, { throwIfNoEntry: false }), undefined);
+    fs.symlinkSync(path.join(tf2, 'tf/console.log'), consoleLog);
+    prepareBotHome(config, 1);
+    assert.equal(fs.lstatSync(consoleLog, { throwIfNoEntry: false }), undefined, 'a stale link is removed');
+    assert.equal(fs.readFileSync(path.join(tf2, 'tf/console.log'), 'utf8'), 'the desktop TF2 console\n');
+    fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -61,7 +61,7 @@ export function modeOptions({ textmode, sound }) {
     return ['-noshaderapi', '-nomouse', ...(sound ? [] : ['-nosound']), '-particles', '0', '+cl_mainmenu_safemode', '1'];
 }
 
-export function tf2Args(game, botId) {
+export function tf2Args(game, botId, { consoleLog = false } = {}) {
     return [
         '-steam', '-game', 'tf',
         ...splitOptions(game.window_options),
@@ -71,7 +71,8 @@ export function tf2Args(game, botId) {
         '-forcenovsync', '+volume', '0', '-noqueuedpacketprocessing', '-limitvsconst', '-nocrashdialog', '-noipx', '-threads', '1',
         ...portOptions(botId, game.port_base, game.port_stride),
         '-nosteamcontroller',
-        ...perfOptions({ lowPriority: game.low_priority, fpsMax: game.fps_max })
+        ...perfOptions({ lowPriority: game.low_priority, fpsMax: game.fps_max }),
+        ...(consoleLog ? ['-condebug'] : [])
     ];
 }
 
@@ -163,7 +164,7 @@ export function tf2Environment(config, context) {
 
 export function tf2Script(config, context) {
     const coreDumps = config.game.core_dumps ? 'ulimit -c unlimited; ' : '';
-    const command = [shellWord(config.game.binary), ...tf2Args(config.game, context.botId).map(shellWord)];
+    const command = [shellWord(config.game.binary), ...tf2Args(config.game, context.botId, { consoleLog: context.consoleLog }).map(shellWord)];
     return `${coreDumps}cd "${bashDoubleQuoteEscape(context.gamePath)}" && ${[...tf2Environment(config, context), ...command].join(' ')}`;
 }
 

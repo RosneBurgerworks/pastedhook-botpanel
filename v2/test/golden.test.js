@@ -155,3 +155,10 @@ test('line buffering: libstdbuf.so comes after the staged cathook library in TF2
     assert.ok(!/\bstdbuf\b/.test(script.replaceAll('libstdbuf.so', '')), 'no stdbuf process in between');
     assert.ok(!tf2Script(config, { ...context, preload: '/home/u/.glABCDEF' }).includes('_STDBUF_'));
 });
+
+test('-condebug is added at the end only when the console is captured', async () => {
+    const config = validateConfig({});
+    assert.ok(!tf2Args(config.game, 1).includes('-condebug'));
+    assert.equal(tf2Args(config.game, 1, { consoleLog: true }).at(-1), '-condebug');
+    assert.ok(tf2Script(config, { botId: 1, name: 'b1', gamePath: '/g', runtimeScript: null, steamid32: '', preload: '', display: ':1', xauthority: '', lavapipePresent: false, consoleLog: true }).endsWith(' -condebug'));
+});

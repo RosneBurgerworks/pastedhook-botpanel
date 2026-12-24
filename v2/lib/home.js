@@ -214,11 +214,13 @@ export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEG
     ensureDirectory(overlayTf, home);
     if (fs.existsSync(sharedTf)) {
         for (const entry of fs.readdirSync(sharedTf)) {
-            if (entry === 'videoconfig_linux.cfg' || entry === 'cfg')
+            if (entry === 'videoconfig_linux.cfg' || entry === 'cfg' || entry === 'console.log')
                 continue;
             ensureSymlink(path.join(overlayTf, entry), path.join(sharedTf, entry), home);
         }
     }
+    if (lstat(path.join(overlayTf, 'console.log'))?.isSymbolicLink())
+        fs.unlinkSync(path.join(overlayTf, 'console.log'));
     ensureVideoconfig(path.join(overlayTf, 'videoconfig_linux.cfg'), home);
     ensureAutoexec({ cfgDir: path.join(overlayTf, 'cfg'), sharedCfgDir: path.join(sharedTf, 'cfg'), home, ipcName });
     const ready = tf2InstallReady(overlay);

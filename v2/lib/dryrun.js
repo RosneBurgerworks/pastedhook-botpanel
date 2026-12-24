@@ -153,6 +153,7 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         steam_got_password_and_cleared_env: fileIncludes(status.logs.steam, 'credential env cleared, hardware env absent, password received'),
         tf2_saw_staged_preload_without_hardware_env: fileIncludes(status.logs.game, 'exists=yes, hardware env absent'),
         steam_ready_line_seen: fileIncludes(status.logs.steam, 'System startup time:'),
+        tf2_console_copied_to_game_log: !(config.game.console_log && config.game.tf2_overlay) || fileIncludes(status.logs.game, 'console: fake console: TF2 console ready'),
         tf2_output_line_buffered_as_configured: fileIncludes(status.logs.game, `stdout line-buffered=${lineBufferLibrary(config) ? 'yes' : 'no'}`),
         root_helper_calls_recorded: JSON.stringify(system.rootctl.calls.map((argv) => argv.slice(3))) === JSON.stringify([['netns-up', String(botId), DRY_RUN_UPLINK], ['netns-down', String(botId), DRY_RUN_UPLINK]]),
         display_socket_removed: !fs.existsSync(displaySocket),
