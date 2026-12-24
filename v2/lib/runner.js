@@ -15,9 +15,10 @@ import { botName } from './paths.js';
 import { ipcPolicy, summarizePeer, trackIpc } from './ipc.js';
 
 export class BotRunner extends EventEmitter {
-    constructor({ botId, config, displays, rootctl, logger, ipc = null, mode = 'real', extraEnv = {}, now = Date.now, prepareHome = prepareBotHome }) {
+    constructor({ botId, config, displays, rootctl, logger, ipc = null, scheduler = null, mode = 'real', extraEnv = {}, now = Date.now, prepareHome = prepareBotHome }) {
         super();
         this.prepareHome = prepareHome;
+        this.scheduler = scheduler;
         this.ipc = ipc;
         this.ipcPolicy = ipcPolicy(config);
         this.ipcTrack = null;
@@ -129,6 +130,12 @@ export class BotRunner extends EventEmitter {
     execute(effect, state) {
         const attempt = state.attempt;
         switch (effect.type) {
+        case 'request_slot':
+            if (this.scheduler)
+                this.scheduler.request(this.botId, attempt);
+            else
+                this.dispatch({ type: 'slot_granted', attempt });
+            break;
         case 'prepare':
             this.queue(attempt, 'preparing', () => this.prepare(), (error) => ({ type: 'prepare_failed', error: error.message }));
             break;

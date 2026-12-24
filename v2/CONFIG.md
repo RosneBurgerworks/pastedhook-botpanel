@@ -27,9 +27,9 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `bots.autostart` | integer[] | `[]` |  | Bot ids the daemon starts on launch. |
 | `bots.kill_grace_seconds` | integer | `8` | CAT_RUNTIME_KILL_GRACE_SECONDS | Seconds between SIGTERM and SIGKILL when stopping a bot's processes. |
 | `bots.real_launch` | boolean | `false` |  | Allow launching real Steam and TF2. Off until the first supervised one-bot run (phase 7); dry-run launches are always allowed. |
-| `scheduler.start_delay_seconds` | integer | `30` | CAT_BOT_START_DELAY_SECONDS | Delay between bot starts in a start wave (used by the scheduler, phase 7). |
-| `scheduler.steam_boot_concurrency` | integer | `5` | CAT_STEAM_BOOT_CONCURRENCY | How many Steam clients may be booting at once (phase 7). |
-| `scheduler.steam_boot_delay_seconds` | integer | `3` | CAT_STEAM_BOOT_DELAY_SECONDS | Delay between Steam boots (phase 7). |
+| `scheduler.start_delay_seconds` | integer | `30` | CAT_BOT_START_DELAY_SECONDS | A new start wave (a Steam boot granted while no bot is booting) waits this long after the previous wave began, as the old panel's start lane did. A started or restarted bot waits in state queued until the scheduler grants it a boot slot. |
+| `scheduler.steam_boot_concurrency` | integer | `5` | CAT_STEAM_BOOT_CONCURRENCY | How many bots may be booting Steam at once: from preparing until steam_ready, a failure or a stop. |
+| `scheduler.steam_boot_delay_seconds` | integer | `3` | CAT_STEAM_BOOT_DELAY_SECONDS | Least time between two Steam boot grants. Queued bots go in order of their last boot, longest ago first, and higher bot ids first among equals (the old start lane order). |
 | `restart.max_failures` | integer | `8` | CAT_AUTO_RESTART_MAX_FAILURES | Failures allowed inside restart.window_seconds before the bot is paused and needs a manual restart. |
 | `restart.window_seconds` | integer | `600` | CAT_AUTO_RESTART_WINDOW_SECONDS | Sliding window for restart.max_failures. |
 | `restart.stable_seconds` | integer | `60` | CAT_AUTO_RESTART_STABLE_SECONDS | A bot running this long has its failure count reset. |

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 
 export const STATES = Object.freeze([
-    'idle', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping',
+    'idle', 'queued', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping',
     'backoff', 'paused', 'auth_invalid', 'account_disabled'
 ]);
 
@@ -85,12 +85,12 @@ function stopTo(state, at, policy, next, reason) {
 }
 
 function begin(state, at, policy, reason, effects = []) {
-    const started = transition(state, 'preparing', at, reason || 'start', {
+    const queued = transition(state, 'queued', at, reason || 'start', {
         attempt: state.attempt + 1,
         processes: { steam: false, game: false },
         backoffUntil: null
     });
-    return { state: started, effects: [...effects, { type: 'clear_timers' }, { type: 'prepare' }] };
+    return { state: queued, effects: [...effects, { type: 'clear_timers' }, { type: 'request_slot' }] };
 }
 
 function fail(state, at, policy, reason) {
@@ -142,6 +142,10 @@ export function step(state, event, policy) {
         if (RESTING.has(state.name))
             return { state: transition(state, 'idle', at, event.reason || 'stop requested', { backoffUntil: null }), effects: [{ type: 'clear_timers' }] };
         return stopTo(state, at, policy, { name: 'idle', reason: event.reason || 'stop requested' }, event.reason || 'stop requested');
+    case 'slot_granted':
+        if (state.name !== 'queued')
+            return unchanged(state);
+        return { state: transition(state, 'preparing', at, state.reason), effects: [{ type: 'prepare' }] };
     case 'prepared':
         if (state.name !== 'preparing')
             return unchanged(state);

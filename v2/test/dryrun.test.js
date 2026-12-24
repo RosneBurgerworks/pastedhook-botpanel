@@ -178,3 +178,44 @@ test('without a running IPC server the bot does not start Steam, as bot.js refus
     await bots.close();
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
+
+test('three fake bots under the start scheduler: two boot Steam at a time, 1 s apart, each matches its own IPC peer, and all stop cleanly', async () => {
+    const baseDir = tmp();
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1, 2, 3] });
+    const config = validateConfig(mergeConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } }, { scheduler: { steam_boot_concurrency: 2, steam_boot_delay_seconds: 1, start_delay_seconds: 0 } }));
+    const bots = createBotSystem({ config, mode: 'dry', extraEnv: environment.env });
+    const runners = [1, 2, 3].map((botId) => bots.runner(botId));
+    const events = [];
+    for (const runner of runners)
+        runner.on('transition', (entry) => events.push({ bot: runner.botId, to: entry.to, at: Date.now() }));
+    let mostBooting = 0;
+    const watch = setInterval(() => { mostBooting = Math.max(mostBooting, bots.scheduler.booting.size); }, 20);
+    try {
+        for (const runner of runners)
+            runner.start('multi-bot test');
+        await Promise.all(runners.map((runner) => runner.waitFor('running', 60000)));
+        assert.ok(mostBooting <= 2, `at most two booting, saw ${mostBooting}`);
+        const grants = events.filter((entry) => entry.to === 'preparing');
+        assert.deepEqual(grants.map((entry) => entry.bot), [3, 2, 1], 'higher ids first among bots that never booted');
+        for (let index = 1; index < grants.length; ++index)
+            assert.ok(grants[index].at - grants[index - 1].at >= 950, `boot ${index} came ${grants[index].at - grants[index - 1].at} ms after the previous one`);
+        const firstReady = Math.min(...events.filter((entry) => entry.to === 'steam_ready').map((entry) => entry.at));
+        assert.ok(grants[2].at >= firstReady, 'b1 waited for a free slot');
+        for (const runner of runners)
+            assert.match(runner.state.reason, new RegExp(`^IPC peer \\d+ \\(fake b${runner.botId}\\)$`));
+        assert.equal(new Set(runners.map((runner) => runner.state.display)).size, 3, 'one display per bot');
+        assert.deepEqual(bots.scheduler.describe().queued, []);
+        const calls = bots.rootctl.calls.map((argv) => argv.slice(3).join(' '));
+        for (const botId of [1, 2, 3])
+            assert.ok(calls.includes(`netns-up ${botId} nordlynx`), `netns-up for b${botId}`);
+        const pids = runners.flatMap((runner) => [runner.children.steam?.pid, runner.children.game?.pid]).filter(Boolean);
+        await bots.stopAll(30000);
+        for (const runner of runners)
+            assert.equal(runner.state.name, 'idle');
+        assert.ok(pids.every((pid) => !pidAlive(pid)), 'no process left');
+    } finally {
+        clearInterval(watch);
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});

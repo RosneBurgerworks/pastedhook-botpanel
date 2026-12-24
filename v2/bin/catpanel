@@ -197,6 +197,9 @@ async function commandStatus(options) {
     for (const bot of state.bots)
         rows.push([bot.bot, bot.state, age(bot.for_seconds), bot.attempt, bot.display || '-', `${bot.pids.steam || '-'}/${bot.pids.game || '-'}`, bot.reason || '']);
     printTable(rows);
+    const queue = health.bots?.start_queue;
+    if (queue && (queue.queued.length || queue.booting.length))
+        console.log(`start queue: ${queue.queued.join(', ') || 'empty'}; booting Steam: ${queue.booting.join(', ') || 'none'} of at most ${queue.limits.steam_boot_concurrency}${queue.next_grant_at ? `; next boot at ${queue.next_grant_at}` : ''}`);
     return EXIT.ok;
 }
 

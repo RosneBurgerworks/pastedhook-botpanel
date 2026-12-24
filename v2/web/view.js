@@ -1,8 +1,9 @@
 export const RESTING = Object.freeze(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
-export const ACTIVE = Object.freeze(['preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running']);
+export const ACTIVE = Object.freeze(['queued', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running']);
 
 export const STATE_LABELS = Object.freeze({
     idle: 'idle',
+    queued: 'queued',
     preparing: 'preparing',
     display: 'display',
     steam_starting: 'Steam starting',

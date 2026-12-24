@@ -49,7 +49,7 @@ v2/
   lib/config.js           one schema with defaults, validation, documentation for every option
   lib/accounts.js         account file reader; secrets never logged or put in argv
   lib/supervisor.js       bot state machine and restart policy (pure, event driven, unit tested)
-  lib/scheduler.js        start lanes, Steam boot concurrency, start waves, restart budget
+  lib/scheduler.js        start queue: Steam boot slots, spacing between boots, start waves (state queued)
   lib/display.js          Xvfb pool
   lib/jail.js             firejail command builders (session jail, game join)
   lib/steam.js            Steam launch and log watcher (ready / fatal patterns as data)

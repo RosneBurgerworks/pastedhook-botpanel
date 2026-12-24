@@ -1,6 +1,7 @@
 import { createLogger } from './log.js';
 import { DisplayPool } from './display.js';
 import { RootCtl } from './rootctl.js';
+import { StartScheduler } from './scheduler.js';
 import { BotRunner } from './runner.js';
 import { botName } from './paths.js';
 import { IpcServer, matchPeers, readNspids, readProcTable } from './ipc.js';
@@ -45,12 +46,21 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         ipcTimer.unref?.();
     }
 
+    const scheduler = new StartScheduler({
+        concurrency: config.scheduler.steam_boot_concurrency,
+        bootDelayMs: config.scheduler.steam_boot_delay_seconds * 1000,
+        waveDelayMs: config.scheduler.start_delay_seconds * 1000,
+        onGrant: (botId, attempt) => runners.get(botId)?.dispatch({ type: 'slot_granted', attempt })
+    });
+
     function runner(botId) {
         if (!Number.isSafeInteger(botId) || botId < 1 || botId > 200)
             throw new Error(`invalid bot id ${botId}`);
         if (!runners.has(botId)) {
             const logger = createLogger({ ...logOptions, name: botName(botId), fields: { bot: botName(botId) } });
-            runners.set(botId, new BotRunner({ botId, config, displays, rootctl, logger, ipc, mode, extraEnv }));
+            const bot = new BotRunner({ botId, config, displays, rootctl, logger, ipc, scheduler, mode, extraEnv });
+            bot.on('transition', (entry) => scheduler.observe(botId, entry.to));
+            runners.set(botId, bot);
         }
         return runners.get(botId);
     }
@@ -67,6 +77,7 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
 
     async function close(timeoutMs = 30000) {
         await stopAll(timeoutMs);
+        scheduler.close();
         clearInterval(ipcTimer);
         const remaining = await ipc.drain().catch(() => 0);
         const stopped = await ipc.stop({ unlink: true, force: true });
@@ -82,8 +93,8 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         const byState = {};
         for (const bot of runners.values())
             byState[bot.state.name] = (byState[bot.state.name] || 0) + 1;
-        return { total: runners.size, by_state: byState };
+        return { total: runners.size, by_state: byState, start_queue: scheduler.describe() };
     }
 
-    return { config, mode, log, displays, rootctl, ipc, runners, runner, stopAll, close, summary, pollIpc };
+    return { config, mode, log, displays, rootctl, ipc, scheduler, runners, runner, stopAll, close, summary, pollIpc };
 }

@@ -12,7 +12,7 @@ export const V2_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 export const FAKE_DIR = path.join(V2_ROOT, 'test', 'fake');
 export const DRY_RUN_UPLINK = 'nordlynx';
 export const DRY_RUN_COMMAND = 'echo catpanel dry run && say hello from the panel';
-export const EXPECTED_PATH = Object.freeze(['idle', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping', 'idle']);
+export const EXPECTED_PATH = Object.freeze(['idle', 'queued', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping', 'idle']);
 
 function writeFile(file, body, mode = 0o644) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -80,6 +80,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         paths: { state_dir: dirs.state, cathook_root: dirs.cathook, accounts_file: path.join(fake, 'accounts.txt') },
         web: { port: 0, auth_file: path.join(dirs.state, 'auth.json') },
         bots: { autostart: botIds, kill_grace_seconds: 3 },
+        scheduler: { start_delay_seconds: 0, steam_boot_delay_seconds: 0 },
         display: { mode: 'per_bot', per_bot: { base: 4200 }, xvfb: path.join(FAKE_DIR, 'Xvfb'), socket_dir: socketDir, lock_dir: dirs.x11, start_timeout_seconds: 5 },
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },
         network: { sysfs_dir: dirs.sysfs, route_file: path.join(fake, 'route'), nordvpn: path.join(FAKE_DIR, 'nordvpn') },

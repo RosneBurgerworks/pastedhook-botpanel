@@ -29,6 +29,7 @@ function run(events, start = initialState(1)) {
 
 const toRunning = [
     { type: 'start' },
+    { type: 'slot_granted' },
     { type: 'prepared' },
     { type: 'display_ready', display: ':101' },
     { type: 'steam_spawned', pid: 10 },
@@ -42,18 +43,19 @@ function effectTypes(entry) {
     return entry.effects.map((effect) => effect.type + (effect.process ? `:${effect.process}:${effect.signal}` : '') + (effect.name ? `:${effect.name}` : ''));
 }
 
-test('happy path walks idle -> preparing -> display -> steam_starting -> steam_ready -> game_starting -> running', () => {
+test('happy path walks idle -> queued -> preparing -> display -> steam_starting -> steam_ready -> game_starting -> running', () => {
     const { state, log } = run(toRunning);
-    assert.deepEqual(log.map((entry) => entry.state), ['preparing', 'display', 'steam_starting', 'steam_starting', 'steam_ready', 'game_starting', 'game_starting', 'running']);
-    assert.deepEqual(effectTypes(log[0]), ['clear_timers', 'prepare']);
-    assert.deepEqual(effectTypes(log[1]), ['acquire_display']);
-    assert.deepEqual(effectTypes(log[2]), ['spawn_steam', 'set_timer:steam_startup']);
-    assert.equal(log[2].effects[1].ms, 900000);
-    assert.deepEqual(effectTypes(log[4]), ['clear_timers', 'set_timer:game_delay']);
-    assert.equal(log[4].effects[1].ms, 8000);
-    assert.deepEqual(effectTypes(log[5]), ['spawn_game', 'set_timer:game_ready']);
-    assert.equal(log[5].effects[0].steamid32, 42);
-    assert.deepEqual(effectTypes(log[7]), ['clear_timers', 'set_timer:stable']);
+    assert.deepEqual(log.map((entry) => entry.state), ['queued', 'preparing', 'display', 'steam_starting', 'steam_starting', 'steam_ready', 'game_starting', 'game_starting', 'running']);
+    assert.deepEqual(effectTypes(log[0]), ['clear_timers', 'request_slot']);
+    assert.deepEqual(effectTypes(log[1]), ['prepare']);
+    assert.deepEqual(effectTypes(log[2]), ['acquire_display']);
+    assert.deepEqual(effectTypes(log[3]), ['spawn_steam', 'set_timer:steam_startup']);
+    assert.equal(log[3].effects[1].ms, 900000);
+    assert.deepEqual(effectTypes(log[5]), ['clear_timers', 'set_timer:game_delay']);
+    assert.equal(log[5].effects[1].ms, 8000);
+    assert.deepEqual(effectTypes(log[6]), ['spawn_game', 'set_timer:game_ready']);
+    assert.equal(log[6].effects[0].steamid32, 42);
+    assert.deepEqual(effectTypes(log[8]), ['clear_timers', 'set_timer:stable']);
     assert.equal(state.attempt, 1);
     assert.equal(state.display, ':101');
     assert.deepEqual(state.processes, { steam: true, game: true });
@@ -80,11 +82,24 @@ test('stop from running kills TF2 then Steam, escalates to SIGKILL, and settles 
 });
 
 test('stop while preparing goes straight to idle and the late prepared report is ignored', () => {
-    const { state, log } = run([{ type: 'start' }, { type: 'stop' }, { type: 'prepared', attempt: 1 }]);
-    assert.deepEqual(log.map((entry) => entry.state), ['preparing', 'idle', 'idle']);
-    assert.deepEqual(effectTypes(log[1]), ['clear_timers', 'release']);
-    assert.deepEqual(log[2].effects, []);
+    const { state, log } = run([{ type: 'start' }, { type: 'slot_granted' }, { type: 'stop' }, { type: 'prepared', attempt: 1 }]);
+    assert.deepEqual(log.map((entry) => entry.state), ['queued', 'preparing', 'idle', 'idle']);
+    assert.deepEqual(effectTypes(log[2]), ['clear_timers', 'release']);
+    assert.deepEqual(log[3].effects, []);
     assert.equal(state.name, 'idle');
+});
+
+test('a queued bot waits for its slot: stop leaves the queue, a second start asks for nothing, a late or foreign grant is ignored', () => {
+    const { state, log } = run([{ type: 'start' }, { type: 'start' }, { type: 'prepared', attempt: 1 }, { type: 'stop' }, { type: 'slot_granted', attempt: 1 }]);
+    assert.deepEqual(log.map((entry) => entry.state), ['queued', 'queued', 'queued', 'idle', 'idle']);
+    assert.deepEqual(log[1].effects, [], 'a second start asks for no second slot');
+    assert.deepEqual(log[4].effects, []);
+    assert.equal(state.name, 'idle');
+    const restarted = run([{ type: 'start' }, { type: 'restart' }]);
+    assert.equal(restarted.state.name, 'queued');
+    assert.equal(restarted.state.attempt, 2);
+    assert.ok(effectTypes(restarted.log[1]).includes('request_slot'));
+    assert.equal(run([{ type: 'start' }, { type: 'slot_granted', attempt: 2 }]).state.name, 'queued', 'a grant for another attempt is ignored');
 });
 
 test('a TF2 crash backs off with the bot.js delays 10s, 30s, 90s, 90s and then retries', () => {
@@ -98,7 +113,7 @@ test('a TF2 crash backs off with the bot.js delays 10s, 30s, 90s, 90s and then r
         delays.push(timer.ms);
         assert.match(crashed.state.reason, /TF2 exited \(code=139/);
         const retried = run([{ type: 'timer', name: 'backoff' }, ...toRunning.slice(1)], crashed.state);
-        assert.equal(retried.log[0].state, 'preparing');
+        assert.equal(retried.log[0].state, 'queued');
         state = retried.state;
     }
     assert.deepEqual(delays, [10000, 30000, 90000, 90000]);
@@ -108,20 +123,21 @@ test('a TF2 crash backs off with the bot.js delays 10s, 30s, 90s, 90s and then r
 test('the 8th failure inside the window pauses the bot; a manual start clears the budget', () => {
     let state = initialState(3);
     for (let failure = 1; failure <= 8; ++failure) {
-        const result = run([{ type: 'start' }, { type: 'prepare_failed', error: 'disk full' }], failure === 1 ? state : { ...state, name: 'backoff' });
+        const result = run([{ type: 'start' }, { type: 'slot_granted' }, { type: 'prepare_failed', error: 'disk full' }], failure === 1 ? state : { ...state, name: 'backoff' });
         state = result.state;
         assert.equal(state.name, failure < 8 ? 'backoff' : 'paused', `failure ${failure}`);
     }
     assert.match(state.reason, /8 failures within 600s; last: prepare failed: disk full/);
     const resumed = run([{ type: 'start' }], state);
-    assert.equal(resumed.state.name, 'preparing');
+    assert.equal(resumed.state.name, 'queued');
     assert.deepEqual(resumed.state.failures, []);
 });
 
 test('failures older than the window do not count and running for stable_seconds clears them', () => {
     const old = { ...initialState(1), failures: [0, 1, 2, 3, 4, 5, 6] };
     const result = step(old, { type: 'start', at: 700000 }, policy);
-    const failed = step(result.state, { type: 'prepare_failed', at: 700001, attempt: 1, error: 'x' }, policy);
+    const granted = step(result.state, { type: 'slot_granted', at: 700000, attempt: 1 }, policy);
+    const failed = step(granted.state, { type: 'prepare_failed', at: 700001, attempt: 1, error: 'x' }, policy);
     assert.equal(failed.state.name, 'backoff');
     assert.deepEqual(failed.state.failures, [700001]);
     const running = run(toRunning, { ...initialState(1), failures: [1, 2, 3] }).state;
@@ -132,7 +148,7 @@ test('failures older than the window do not count and running for stable_seconds
 
 test('E5 invalid password and E43 disabled account stop the bot without retry', () => {
     for (const [event, name] of [['auth_invalid', 'auth_invalid'], ['account_disabled', 'account_disabled']]) {
-        const { state, log } = run([...toRunning.slice(0, 4), { type: event }, { type: 'steam_exited', code: 5, signal: null }]);
+        const { state, log } = run([...toRunning.slice(0, 5), { type: event }, { type: 'steam_exited', code: 5, signal: null }]);
         assert.equal(log.at(-2).state, 'stopping');
         assert.deepEqual(effectTypes(log.at(-2)), ['clear_timers', 'kill:steam:SIGTERM', 'set_timer:kill']);
         assert.equal(state.name, name);
@@ -150,11 +166,11 @@ test('Steam startup timeout, Steam fatal, X client cap and Steam exit before TF2
         [{ type: 'steam_exited', code: 1, signal: null }, /Steam exited \(code=1/]
     ];
     for (const [event, reason] of cases) {
-        const { state } = run([...toRunning.slice(0, 4), event, { type: 'steam_exited', code: 0, signal: null }]);
+        const { state } = run([...toRunning.slice(0, 5), event, { type: 'steam_exited', code: 0, signal: null }]);
         assert.equal(state.name, 'backoff');
         assert.match(state.reason, reason);
     }
-    const tf2Late = run([...toRunning.slice(0, 7), { type: 'timer', name: 'game_ready' }]);
+    const tf2Late = run([...toRunning.slice(0, 8), { type: 'timer', name: 'game_ready' }]);
     assert.equal(tf2Late.state.name, 'stopping');
     assert.match(tf2Late.state.reason, /TF2 not ready after 300s/);
 });
@@ -162,18 +178,18 @@ test('Steam startup timeout, Steam fatal, X client cap and Steam exit before TF2
 test('restart while running stops, then starts a new attempt without waiting for backoff', () => {
     const { state, log } = run([...toRunning, { type: 'restart' }, { type: 'game_exited' }, { type: 'steam_exited' }]);
     assert.equal(log.at(-3).state, 'stopping');
-    assert.equal(state.name, 'preparing');
+    assert.equal(state.name, 'queued');
     assert.equal(state.attempt, 2);
-    assert.deepEqual(effectTypes(log.at(-1)), ['clear_timers', 'release', 'clear_timers', 'prepare']);
+    assert.deepEqual(effectTypes(log.at(-1)), ['clear_timers', 'release', 'clear_timers', 'request_slot']);
 });
 
 test('a process reported as spawned after a stop began is killed immediately', () => {
-    const { state, log } = run([{ type: 'start' }, { type: 'prepared' }, { type: 'display_ready', display: ':5' }, { type: 'stop' }, { type: 'steam_spawned', pid: 9 }]);
+    const { state, log } = run([{ type: 'start' }, { type: 'slot_granted' }, { type: 'prepared' }, { type: 'display_ready', display: ':5' }, { type: 'stop' }, { type: 'steam_spawned', pid: 9 }]);
     assert.equal(log.at(-2).state, 'idle');
     assert.equal(state.name, 'idle');
     assert.deepEqual(effectTypes(log.at(-1)), ['kill:steam:SIGKILL']);
     assert.deepEqual(state.processes, { steam: false, game: false });
-    const stopping = run([{ type: 'start' }, { type: 'prepared' }, { type: 'display_ready', display: ':5' }, { type: 'steam_spawned' }, { type: 'steam_ready' }, { type: 'timer', name: 'game_delay' }, { type: 'stop' }, { type: 'game_spawned', pid: 12 }]);
+    const stopping = run([{ type: 'start' }, { type: 'slot_granted' }, { type: 'prepared' }, { type: 'display_ready', display: ':5' }, { type: 'steam_spawned' }, { type: 'steam_ready' }, { type: 'timer', name: 'game_delay' }, { type: 'stop' }, { type: 'game_spawned', pid: 12 }]);
     assert.equal(stopping.state.name, 'stopping');
     assert.deepEqual(effectTypes(stopping.log.at(-1)), ['kill:game:SIGTERM']);
 });
@@ -188,6 +204,7 @@ test('events from an older attempt and timers from another state are ignored', (
 test('steam.assume_ready_seconds turns the fallback timer into steam_ready', () => {
     const assume = { ...policy, steamAssumeReadyMs: 5000 };
     let { state, effects } = step(initialState(1), { type: 'start', at: 1 }, assume);
+    ({ state, effects } = step(state, { type: 'slot_granted', at: 1, attempt: 1 }, assume));
     ({ state, effects } = step(state, { type: 'prepared', at: 2, attempt: 1 }, assume));
     ({ state, effects } = step(state, { type: 'display_ready', at: 3, attempt: 1, display: ':1' }, assume));
     assert.ok(effects.some((effect) => effect.name === 'steam_assume_ready' && effect.ms === 5000));
@@ -210,6 +227,8 @@ test('Supervisor queues events dispatched from effect handlers and reports every
     supervisor.on('transition', (entry) => transitions.push(`${entry.from}>${entry.to}`));
     supervisor.on('effect', (effect, state) => {
         const attempt = state.attempt;
+        if (effect.type === 'request_slot')
+            supervisor.dispatch({ type: 'slot_granted', attempt });
         if (effect.type === 'prepare')
             supervisor.dispatch({ type: 'prepared', attempt });
         if (effect.type === 'acquire_display')
@@ -220,7 +239,7 @@ test('Supervisor queues events dispatched from effect handlers and reports every
         }
     });
     supervisor.dispatch({ type: 'start' });
-    assert.deepEqual(transitions, ['idle>preparing', 'preparing>display', 'display>steam_starting', 'steam_starting>steam_ready']);
+    assert.deepEqual(transitions, ['idle>queued', 'queued>preparing', 'preparing>display', 'display>steam_starting', 'steam_starting>steam_ready']);
     assert.equal(describeState(supervisor.state, clock).state, 'steam_ready');
     assert.equal(describeState(supervisor.state, clock).steamid32, 7);
 });
@@ -232,7 +251,7 @@ test('ipc_lost restarts a running bot as a counted failure and is ignored in any
     assert.match(state.reason, /^IPC lost: IPC peer missing or stale for 181s/);
     assert.equal(state.failures.length, 1);
     assert.ok(effectTypes(last).includes('kill:game:SIGTERM'));
-    for (const prefix of [toRunning.slice(0, 1), toRunning.slice(0, 5), toRunning.slice(0, 7)]) {
+    for (const prefix of [toRunning.slice(0, 1), toRunning.slice(0, 2), toRunning.slice(0, 6), toRunning.slice(0, 8)]) {
         const before = run(prefix).state;
         const after = run([...prefix, { type: 'ipc_lost', reason: 'x' }]).state;
         assert.equal(after.name, before.name);
