@@ -31,7 +31,8 @@ Firejail and log watcher (measured before the prep, PHASE7.md 1): firejail 0.9.8
 - Pass criteria while running, all met: the password is only in the argv of jailed Steam processes (`bash ~/.steam/steam/steam.sh`, whose parent is firejail, and `steam`; none in firejail, the daemon or any host shell); `catpanel ipc status` shows the peer as b1 with its friend id, a process-shared mutex and catpanel-ipcd in slot 0; a command sent with `catpanel ipc exec b1` runs in TF2's console; `/opt/cathook/data/configs/autosaves` still holds 19 files; no Steam login in any log.
 - TF2's stdout goes into a pipe, so glibc buffers it in blocks and `b1.game.log` lags: the first `echo catpanel-phase7` did not show up there. `con_logfile catpanel_console.log` (written into the bot's private `pup_tf2/tf/`), a second `echo`, then `con_logfile ""` proved the command ran. The fatal-pattern check is unaffected for loader errors, which go to stderr. Follow-up: give TF2 a line-buffered stdout (a pty, or `stdbuf -oL`, which itself uses `LD_PRELOAD` and must not disturb the staged cathook preload).
 - Command 2 in this run (10 bytes, 12:37:29) came through the API from the panel, not from the session; the daemon logs only target and length.
-- Still to do: the stop and cleanup check (PHASE7 step 5), the optional TF2 crash and cached-login tests (steps 6 and 7).
+- Stop and cleanup, all met: `catpanel terminate b1` took b1 to `idle` within a second, then `catpanel stop`. Afterwards none of the 14 processes of b1's jail mount namespace were left, no `tf_linux64`, no firejail sandbox, Xvfb `:101` with its socket and lock gone, `catbotns1` and `veth1` gone (`netns-down 1 eno1` exited 0, the uplink `netns-up` used), `/dev/shm/catpanel_ipc` removed; the desktop Steam kept running. `/opt/steamapps` stays mounted until reboot, by design. catpanel-ipcd reported one peer slot still marked live when it stopped two seconds after TF2 exited: cathook's slot is only swept after `ipc.dead_seconds` (10 s), and the forced unlink covers it.
+- Phase 7's first run passed. Still open: the optional TF2 crash and cached-login tests (PHASE7 steps 6 and 7) and the line-buffered TF2 stdout above.
 
 ## Phase 4: authentication (2026-12-24)
 
@@ -250,4 +251,4 @@ Not done in phase 6: no config editor (the config file stays the source; `catpan
 
 ## Next: the first real one-bot run (phase 7, user present)
 
-`PHASE7.md` has the plan, the user's decisions and the pass criteria. With the phase 7 prep the user's part is two commands, `v2/bin/catpanel setup` once and `catpanel start`; then b1 starts by itself and we watch it together.
+The first run passed on 2026-12-24 (above, "Phase 7 run"); `PHASE7.md` has the plan and the pass criteria. Next, in order: the optional TF2 crash and cached-login tests (PHASE7 steps 6 and 7, user present), a line-buffered TF2 stdout, then phase 8 (crash bundles, metrics) and phase 9 (`catpanel update`, the rest of setup, cut-over). Starting a bot now takes `catpanel start`, then `catpanel restart b1` or the UI (`bots.autostart` is `[]` at the user's choice).
