@@ -194,7 +194,7 @@ Not done in phase 6: no config editor (the config file stays the source; `catpan
 - `ipc-inject` (only with `jail.private_dev`) is tested without root: the helper's dry-run output and the in-jail script's logic under fake commands. The real `firejail --join-filesystem` as root has not run; verify it in phase 7 if `private_dev` is wanted.
 - IPC: done in phase 5; `running` now comes from the matched IPC peer, not the alive probe of item 13. The old `/dev/dri` export (`ensure_host_dri_export`, errors ignored, unused by textmode's llvmpipe) is not ported.
 - Shared mounts `/opt/catbot-shared-steam` and `/opt/steamapps` are assumed to exist (the old panel creates them as root on start; `catpanel setup` is phase 9). Check with `mountpoint` before the first run.
-- Not verified on real firejail: that it passes the caller's environment (`CATPANEL_STEAM_*`) into the sandbox, and that SIGTERM to the firejail process group stops the sandboxed Steam and TF2 (otherwise use `firejail --shutdown=b<N>`).
+- Measured on real firejail on 2026-12-24 with throwaway sandboxes (PHASE7.md): it passes the caller's environment (`CATPANEL_STEAM_*`) into the sandbox, and SIGTERM to the session's or a `--join`'s process group stops what runs inside, so no `firejail --shutdown` is needed.
 - To verify on the real Steam client: whether `-login <user>` with cached credentials works after the first login, so the password can be left out of the jailed argv too; setup should recommend `hidepid` on `/proc`.
 - Not ported yet: TF2 `launch_mode` `steam`, navmesh sync, steamwebhelper cleanup, login-UI timeout, VGUI version warning, SDK64 repair, `ldd` dependency check, the Steam `--reset` path (builder and golden test exist, not wired), clearing old Steam logs before start, adopting Steam/TF2 after a daemon restart (only Xvfb is adopted), the scheduler (lanes, boot concurrency, waves).
 - Config keys defined for later phases and not read by phases 1–3 code: `scheduler.start_delay_seconds`, `scheduler.steam_boot_concurrency`, `scheduler.steam_boot_delay_seconds`, `network.require_vpn`, `steam.steamapps_source`, `steam.vgui_target_version`, `steam.webhelper.cleanup`, `steam.webhelper.cleanup_seconds`, `steam.logged_in_game_delay_seconds`, `steam.login_ui_timeout_seconds`, `game.gdb_crash_reports` (the three `ipc.*` limits that were here are read since phase 5); `steam.overlay_dir` is only used for the link (the helper has the path built in); `game.launch_mode` only allows `direct`.
@@ -210,7 +210,7 @@ Not done in phase 6: no config editor (the config file stays the source; `catpan
 
 ## Next: the first real one-bot run (phase 7, user present)
 
-Code first: check the Steam log watcher against real Steam output. Then, with the user:
+**`PHASE7.md` has the full plan**: what was measured on 2026-12-24 (the old panel is stopped, `/opt/steamapps` is not mounted, no VPN interface is up, v2's Steam patterns match real logs), three decisions for the user, the code work before the run, the run with pass criteria, and the abort steps. The short version below predates it:
 
 1. The user installs the helper and its sudoers rule (v2 never runs sudo itself):
    `sudo install -o root -g root -m 0755 v2/helper/catpanel-root /usr/local/libexec/catpanel-root`, and with `sudo visudo -f /etc/sudoers.d/catpanel` the line `sunny ALL=(root) NOPASSWD: /usr/local/libexec/catpanel-root`.
