@@ -14,6 +14,10 @@ say('Setting breakpad minidump AppID = 440');
 say(`fake tf_linux64: cwd=${process.cwd()} bot=${env.CAT_BOT_NAME} id=${env.CAT_BOT_ID} steamid32=${env.CAT_STEAMID32} display=${env.DISPLAY}`);
 say(`fake tf_linux64: staged preload ${staged || '<none>'} exists=${staged && fs.existsSync(staged) ? 'yes' : 'no'}, hardware env ${hardwareEnv ? 'PRESENT' : 'absent'}`);
 say(`fake tf_linux64: -game ${after('-game')} -port ${after('-port')} +clientport ${after('+clientport')} +fps_max ${after('+fps_max') || 'uncapped'}`);
+if (env.CATPANEL_FAKE_HOME && !fs.existsSync(`${env.CATPANEL_FAKE_HOME}/.steam/sdk64/steamclient.so`)) {
+    say(`${env.HOME}/.steam/sdk64/steamclient.so: cannot open shared object file: No such file or directory`);
+    process.exit(134);
+}
 if (env.CATPANEL_FAKE_GAME_FATAL === '1') {
     say('AppFramework : Unable to load module engine.so!');
     process.exit(1);

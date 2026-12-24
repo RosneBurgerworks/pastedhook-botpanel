@@ -4,7 +4,7 @@ import { readAccounts, accountForBot } from './accounts.js';
 import { readAuthFile } from './auth.js';
 import { pidAlive, displayPlan } from './display.js';
 import { cathookLibraryCandidates, resolveCathookLibrary } from './game.js';
-import { tf2InstallReady, LEGACY_IPC_SEGMENT } from './home.js';
+import { tf2InstallReady, LEGACY_IPC_SEGMENT, STEAM_SDK64_SOURCES } from './home.js';
 import { findExecutable, resolveUplink } from './network.js';
 import { botName } from './paths.js';
 import { checkHelperFile } from './rootctl.js';
@@ -242,7 +242,11 @@ export async function runPreflight(config, { botId = 1, mode = 'real', host = {}
     }
     add('ipc_binary', executable(config.ipc.binary) ? ['ok', config.ipc.binary] : ['fail', `${config.ipc.binary} is not built; run make -C ${path.dirname(path.dirname(config.ipc.binary))}`]);
     add('accounts', accountsCheck(config, botId));
-    add('steam_seed', steamRootReady(config.steam.shared_root) ? ['ok', `${config.steam.shared_root} is a ready Steam install`] : ['fail', `${config.steam.shared_root} lacks steam.sh, ubuntu12_32/steam or ubuntu12_32/steam-runtime/run.sh`]);
+    const sdk64 = STEAM_SDK64_SOURCES.some((name) => fs.existsSync(path.join(config.steam.shared_root, name, 'steamclient.so')));
+    if (!steamRootReady(config.steam.shared_root))
+        add('steam_seed', ['fail', `${config.steam.shared_root} lacks steam.sh, ubuntu12_32/steam or ubuntu12_32/steam-runtime/run.sh`]);
+    else
+        add('steam_seed', sdk64 ? ['ok', `${config.steam.shared_root} is a ready Steam install with a 64-bit steamclient.so`] : ['fail', `${config.steam.shared_root} has no linux64/steamclient.so or ubuntu12_64/steamclient.so, which TF2 loads from ~/.steam/sdk64`]);
     const tf2 = tf2Check(config, system);
     add('tf2', tf2.result);
     const library = resolveCathookLibrary(config);

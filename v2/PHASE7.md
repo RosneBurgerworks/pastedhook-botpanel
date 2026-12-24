@@ -31,7 +31,7 @@ The user also asked for fewer manual steps, so `catpanel setup` and the checks i
 3. Root-helper verb `steamapps-mount` (DESIGN 4.2).
 4. `catpanel setup`: four questions, the config file, the accounts file mode, the `catpanel-ipcd` build, the browser password, the root helper and its sudoers rule through sudo after showing the commands, a `catpanel` command in `~/.local/bin`, then preflight.
 5. `catpanel start`: a real start builds `catpanel-ipcd` when needed and runs preflight for every `bots.autostart` bot; a FAIL stops it (`--force` skips the checks).
-6. Not needed for this run, and later as before: the scheduler, webhelper cleanup, login-UI timeout, VGUI version warning, navmesh sync, SDK64 repair, `ldd` check, the Steam `--reset` path, and adopting a running bot after a daemon restart.
+6. Not needed for this run, and later as before: the scheduler, webhelper cleanup, login-UI timeout, VGUI version warning, navmesh sync, `ldd` check, the Steam `--reset` path, and adopting a running bot after a daemon restart.
 
 ## 4. The run (you present, about 30–45 min)
 
@@ -58,6 +58,8 @@ Stop:
 Optional, if everything above passed:
 6. Kill TF2 (`kill -SEGV <tf2 pid>`): b1 must back off, restart and reach `running` again, with the failure counted.
 7. Measure whether `-login <user>` without the password logs in on the second start (DESIGN 4.3). If it does, an option can leave the password out of the jailed argv too.
+
+First attempts, 2026-12-24 (details in HANDOFF.md, "Phase 7 run, first attempts"): setup, the checks, `steamapps-mount`, `netns-up` and the Steam login all worked for real; TF2 then exited 134 for lack of `~/.steam/sdk64/steamclient.so`, which `bot.js` used to copy in and v2 now copies too. The run continues from step 3 with the fixed code.
 
 ## 5. Abort and cleanup, at any point
 

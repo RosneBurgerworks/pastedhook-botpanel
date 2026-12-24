@@ -226,6 +226,30 @@ export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEG
     return { ready, reason: ready ? null : `TF2 overlay ${overlay} is incomplete` };
 }
 
+export const STEAM_SDK64_SOURCES = Object.freeze(['linux64', 'ubuntu12_64']);
+
+export function ensureSteamSdk64({ steamRoot, home, log }) {
+    const source = STEAM_SDK64_SOURCES.map((name) => path.join(steamRoot, name)).find((dir) => fs.existsSync(path.join(dir, 'steamclient.so')));
+    if (!source)
+        return { ready: false, reason: `no 64-bit steamclient.so in ${STEAM_SDK64_SOURCES.map((name) => path.join(steamRoot, name)).join(' or ')}; TF2 needs it as ~/.steam/sdk64/steamclient.so` };
+    const real = fs.realpathSync(source);
+    const target = path.join(home, '.steam', 'sdk64');
+    const status = lstat(target);
+    try {
+        if (status?.isDirectory() && fs.statSync(path.join(target, 'steamclient.so')).size === fs.statSync(path.join(real, 'steamclient.so')).size)
+            return { ready: true, reason: null };
+    } catch {
+    }
+    ensureDirectory(path.dirname(target), home);
+    if (!inside(target, home))
+        throw new Error(`refusing to manage ${target}: outside bot home ${home}`);
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.cpSync(real, target, { recursive: true, dereference: true });
+    const ready = fs.existsSync(path.join(target, 'steamclient.so'));
+    log('info', `Steam sdk64 ${ready ? 'ready' : 'incomplete'} at ${target} (copied from ${real}, as bot.js did)`);
+    return { ready, reason: ready ? null : `steamclient.so missing in ${target} after copying ${real}` };
+}
+
 export function prepareSteamOverlayLink({ merged, steamRoot, home, log }) {
     ensureSymlink(steamRoot, merged, home);
     const dotSteam = path.join(home, '.steam');
@@ -249,6 +273,7 @@ export function prepareBotHome(config, botId, { log = () => {} } = {}) {
         steam = prepareSteamLinks({ sharedRoot: config.steam.shared_root, steamRoot, home, log });
     else
         steam = prepareSteamOverlayLink({ merged: path.join(config.steam.overlay_dir, botName(botId), 'merged'), steamRoot, home, log });
+    const sdk64 = steam.ready ? ensureSteamSdk64({ steamRoot, home, log }) : { ready: false, reason: 'the bot Steam root is not ready' };
     let tf2 = { ready: false, reason: 'game.tf2_overlay is off' };
     if (config.game.tf2_overlay)
         tf2 = prepareTf2Overlay({ sharedTf2: config.game.tf2_path, overlay: tf2OverlayPath(home), home, log, ipcName: config.ipc.name });
@@ -259,6 +284,8 @@ export function prepareBotHome(config, botId, { log = () => {} } = {}) {
         steamRoot,
         steamReady: steam.ready,
         steamReason: steam.reason,
+        sdk64Ready: sdk64.ready,
+        sdk64Reason: sdk64.reason,
         overlayReady: tf2.ready,
         overlayReason: tf2.reason,
         runtimeScript: steamRuntimeScript(steamRoot)

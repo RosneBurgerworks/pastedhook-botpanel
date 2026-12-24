@@ -93,7 +93,7 @@ if (join !== null) {
     } catch {
     }
     const visible = visiblePaths(home);
-    run(command.map((arg) => privateTmp(tmp, arg, visible).replace(/\bLD_PRELOAD=/g, 'CATPANEL_FAKE_PRELOAD=')), { ...process.env }, () => {});
+    run(command.map((arg) => privateTmp(tmp, arg, visible).replace(/\bLD_PRELOAD=/g, 'CATPANEL_FAKE_PRELOAD=')), { ...process.env, CATPANEL_FAKE_HOME: home || '' }, () => {});
 } else {
     const name = option('name');
     if (!name || !/^b[0-9]{1,3}$/.test(name)) {
@@ -108,7 +108,7 @@ if (join !== null) {
     const home = option('private');
     fs.writeFileSync(path.join(dir, 'home'), home || '');
     const visible = visiblePaths(home);
-    const env = { ...process.env };
+    const env = { ...process.env, CATPANEL_FAKE_HOME: home || '' };
     for (const entry of options) {
         if (!entry.startsWith('--env='))
             continue;

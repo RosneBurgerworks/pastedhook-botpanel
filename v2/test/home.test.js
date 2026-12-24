@@ -120,3 +120,30 @@ test('autoexec: v2 segment lines go right before cat_ipc_connect, replace older 
     assert.equal(withIpcServer('cat_load bot\n', 'catpanel_ipc'), 'cat_load bot\ncat set settings.autosave false\ncat set ipc.server catpanel_ipc\n');
     assert.equal(withIpcServer(shared, 'cathook_followbot_server'), shared);
 });
+
+test('bot home: ~/.steam/sdk64 is a copy of the seed\'s linux64, made once and refreshed when steamclient.so changes size', () => {
+    const { dir, shared, config } = world();
+    const missing = prepareBotHome(config, 1);
+    assert.equal(missing.sdk64Ready, false);
+    assert.match(missing.sdk64Reason, /no 64-bit steamclient\.so/);
+    fs.mkdirSync(path.join(shared, 'linux64'), { recursive: true });
+    fs.writeFileSync(path.join(shared, 'linux64/steamclient.so'), 'client v1');
+    fs.writeFileSync(path.join(shared, 'linux64/crashhandler.so'), 'handler');
+    const first = prepareBotHome(config, 1);
+    const sdk64 = path.join(first.home, '.steam/sdk64');
+    assert.equal(first.sdk64Ready, true);
+    assert.ok(fs.lstatSync(sdk64).isDirectory(), 'a real directory, not a link');
+    assert.equal(fs.readFileSync(path.join(sdk64, 'steamclient.so'), 'utf8'), 'client v1');
+    assert.ok(fs.existsSync(path.join(sdk64, 'crashhandler.so')));
+    const inode = fs.statSync(path.join(sdk64, 'steamclient.so')).ino;
+    prepareBotHome(config, 1);
+    assert.equal(fs.statSync(path.join(sdk64, 'steamclient.so')).ino, inode, 'not copied again while the size matches');
+    fs.writeFileSync(path.join(shared, 'linux64/steamclient.so'), 'client v2, a bigger build');
+    prepareBotHome(config, 1);
+    assert.equal(fs.readFileSync(path.join(sdk64, 'steamclient.so'), 'utf8'), 'client v2, a bigger build');
+    fs.rmSync(sdk64, { recursive: true });
+    fs.symlinkSync('/nonexistent', sdk64);
+    assert.equal(prepareBotHome(config, 1).sdk64Ready, true, 'a stray link is replaced by a copy');
+    assert.ok(fs.lstatSync(sdk64).isDirectory());
+    fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -208,6 +208,8 @@ export class BotRunner extends EventEmitter {
         }
         if (!this.home.steamReady)
             throw new Error(this.home.steamReason || 'bot Steam root is not ready');
+        if (!this.home.sdk64Ready)
+            throw new Error(this.home.sdk64Reason || 'bot ~/.steam/sdk64 is not ready');
         const ipc = this.ipc ? await this.ipc.waitReady() : { ok: false, error: 'no IPC server configured' };
         if (!ipc.ok)
             throw new Error(`IPC server not ready: ${ipc.error}`);
