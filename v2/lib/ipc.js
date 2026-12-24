@@ -236,6 +236,32 @@ export function summarizePeer(peer) {
     };
 }
 
+export function newSendHistory() {
+    return { anyAt: null, broadcastAt: null, byTarget: new Map() };
+}
+
+export function pacingDelay(history, { target, nextSlot, now, spacingMs, wrapGuardMs }) {
+    const broadcast = history.broadcastAt ?? -Infinity;
+    let earliest = target >= 0
+        ? Math.max(history.byTarget.get(target) ?? -Infinity, broadcast) + spacingMs
+        : Math.max(broadcast, ...history.byTarget.values()) + spacingMs;
+    if (nextSlot === 0)
+        earliest = Math.max(earliest, (history.anyAt ?? -Infinity) + wrapGuardMs);
+    return Math.max(0, earliest - now);
+}
+
+export function recordSend(history, target, at, spacingMs) {
+    history.anyAt = at;
+    if (target >= 0)
+        history.byTarget.set(target, at);
+    else
+        history.broadcastAt = at;
+    for (const [key, value] of history.byTarget) {
+        if (at - value >= spacingMs)
+            history.byTarget.delete(key);
+    }
+}
+
 function lineReader(stream, onLine) {
     let buffer = '';
     stream.setEncoding('utf8');
@@ -270,7 +296,7 @@ export class IpcServer extends EventEmitter {
         this.restartTimer = null;
         this.stopping = false;
         this.sendChain = Promise.resolve();
-        this.lastSendAt = 0;
+        this.history = newSendHistory();
         this.lastSnapshotAt = null;
     }
 
@@ -427,17 +453,20 @@ export class IpcServer extends EventEmitter {
         const prepared = prepareCommand(command);
         if (!Number.isSafeInteger(target) || target < -1 || target >= MAX_PEERS)
             return Promise.reject(new IpcError(`the target must be -1 or 0..${MAX_PEERS - 1}`, 400));
+        const { send_spacing_ms: spacingMs, wrap_guard_ms: wrapGuardMs } = this.config.ipc;
         const run = async () => {
-            const status = await this.status();
-            const nextSlot = (status.command_count + 1) % COMMAND_BUFFER;
-            const gap = nextSlot === 0 ? this.config.ipc.wrap_guard_ms : this.config.ipc.send_spacing_ms;
-            const wait = this.lastSendAt + gap - this.now();
-            if (wait > 0)
+            for (let round = 0; round < 4; ++round) {
+                const status = await this.status();
+                const nextSlot = (status.command_count + 1) % COMMAND_BUFFER;
+                const wait = pacingDelay(this.history, { target, nextSlot, now: this.now(), spacingMs, wrapGuardMs });
+                if (!wait)
+                    break;
                 await this.sleep(wait);
+            }
             const result = await this.request(`send ${target} ${prepared.hex}`, 'send');
-            this.lastSendAt = this.now();
             if (!result.ok)
                 throw new IpcError(result.error, /busy/.test(result.error) ? 503 : 409);
+            recordSend(this.history, target, this.now(), spacingMs);
             this.commandCount = result.command_number;
             return { ...result, text: prepared.text };
         };

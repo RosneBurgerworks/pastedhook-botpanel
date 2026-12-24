@@ -70,11 +70,18 @@ Differences from `catbot-ipc-server-main`, all deliberate:
 2. Its own segment `catpanel_ipc`, named in the autoexec, so it runs beside the old server, which keeps `cathook_followbot_server`.
 3. Process-shared mutex; `trylock` polling; stuck-lock report and release.
 4. Long commands bypass `CatMemoryPool`.
-5. Send pacing and the wrap guard.
+5. Send pacing and the wrap guard, both 1.25 s since the follow-up below.
 6. Adoption across restarts and atomic creation. A clean daemon stop removes the segment after a 2 s drain, since every v2 bot is stopped by then.
 7. `query` reads the table without the lock (the old console took it).
 8. No `kill` (restart the bot instead).
 9. Slot 0 is the server's, as before, so bot ids stay 1..N.
+
+Follow-up, 2026-12-24: pacing for cathook's once-a-second reads. The old-panel IPC guard session found it, and it is confirmed in cathook's `src/hack.cpp`: `ProcessCommands` runs at most once a second (`ipc_timer`), and the commands of one read go onto a `std::stack` that runs one per frame, newest first. The phase 5 pacing (5 ms between sends, 1 s before slot 0) did not cover that, and the tests had missed it because their clients read every 5–10 ms.
+- `lib/ipc.js`: `pacingDelay` and `recordSend` space two commands that reach the same peer by `ipc.send_spacing_ms` (now 1,250 ms; a command for every peer counts for each). A command landing in slot 0 waits `ipc.wrap_guard_ms` (now 1,250 ms) after the previous one of any target.
+- `catpanel-ipcd peer` gained `--read-interval-ms` and `--lifo` to read like cathook, and the dry run's fake TF2 uses both.
+- Measured with a throwaway script and pacing switched off: A, B, C sent at once ran C, B, A at the cathook-like peer, and a command written just before the wrap was lost. With the defaults, the new tests show send order and no loss.
+- Tests: `ipc.test.js` +3 (the pacing cases; three commands to one peer run in order at a cathook-like peer; across the wrap such a peer loses nothing). `cli.test.js` now also checks that four commands from four CLI calls ran in send order at the cathook-like fake bot. `node --test v2/test` → tests 137 / pass 137 / fail 0.
+- A game that stalls longer than 1.25 s, as during a map load, still reads several commands at once and runs them in reverse; DESIGN 7.7 proposes the cathook fix.
 
 Not done in phase 5; phase 7 must verify:
 - real cathook against `catpanel-ipcd`: `cat set ipc.server` taking effect before `cat_ipc_connect`; no new file in cathook's `configs/autosaves/`; matching through firejail's PID namespace (`NSpid`); the friend id arriving within `ipc.identity_timeout_seconds`;
@@ -184,6 +191,8 @@ Not done in phase 6: no config editor (the config file stays the source; `catpan
 15. **IPC segment in the jail.** Measured with a throwaway firejail 0.9.82.2 sandbox and a file of my own in `/dev/shm`: with the bots' flags (`--read-write=/dev/shm`) the jail sees the host `/dev/shm` (same inode, writable); with `--private-dev` it does not. So in the default configuration v2 makes no root call for IPC, while `bot.js` ran two `sudo` steps (host bind mount and `firejail --join-filesystem` inject) after every Steam start and again before every TF2 launch, the second being a no-op there. With `jail.private_dev` v2 calls `ipc-inject b<N>` once after the jail exists (retried for up to 15 s) and refuses to start TF2 until it succeeded. Like `bot.js`, a bot is not started while `ipc.segment` is missing.
 
 ## Findings about the old panel (not changed, it is outside `v2/`)
+
+- **Long IPC commands, guard on a branch (2026-12-24):** commit `baab110` on `claude/friendly-turing-8f9c25` (from `main`, not merged). The old `console`, `exec` and `exec_all` split a command longer than 62 bytes at `;` into type-1 pieces sent 1.25 s apart, and refuse what they cannot split. The old UI's direct route answers 400 with the reason. The running panel only gets this after a merge, `make -C catbot-ipc-server-main` and `./stop` then `./start`.
 
 - **IPC (measured 2026-12-24 with throwaway segments; the live one was never touched):** a send of 63 characters or more through SimpleIPC (`SendMessage` → `CatMemoryPool::alloc`) kills the sender with SIGSEGV while it holds the mutex, and the mutex stays locked (`try_lock` fails). So the old console or `exec`/`exec_all` with a long command, or cathook's own `ipc_exec`/`ipc_exec_all`/`ipc_sync_all`, leave the IPC locked for every peer: new bots hang in `cat_ipc_connect` and the old server's sweep blocks until someone runs `ipc_fix_deadlock` in a bot console. The panel's direct-command route reaches this with any long command typed in the old UI. Also: `InitManager` never constructs the mutex (`__kind` is 0, private), and clients scan the command ring in slot order (DESIGN 4.7 and 7).
 

@@ -119,8 +119,13 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         Object.values(runningStatus.pids).filter(Boolean).forEach((pid) => pids.add(pid));
         if (onRunning)
             await onRunning(bot, system);
-        if (runningStatus.ipc?.id > 0)
+        if (runningStatus.ipc?.id > 0) {
             await system.ipc.send(runningStatus.ipc.id, DRY_RUN_COMMAND);
+            const sent = Buffer.from(DRY_RUN_COMMAND.replace(' && ', ' ; ')).toString('hex');
+            const until = Date.now() + 5000;
+            while (Date.now() < until && !fileIncludes(runningStatus.logs.game, sent))
+                await sleep(100);
+        }
         await sleep(holdSeconds * 1000);
         bot.stop('dry run finished');
         await bot.waitFor('idle', 30000);

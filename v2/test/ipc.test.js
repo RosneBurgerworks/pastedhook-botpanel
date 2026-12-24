@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mergeConfig, validateConfig } from '../lib/config.js';
 import {
-    IpcError, IpcServer, decodeSnapshot, legacyQueryResult, matchPeers, parseStat, prepareCommand, readNspids, readProcTable, trackIpc
+    IpcError, IpcServer, decodeSnapshot, legacyQueryResult, matchPeers, newSendHistory, pacingDelay, parseStat, prepareCommand, readNspids, readProcTable, recordSend, trackIpc
 } from '../lib/ipc.js';
 import { IPCD, Lines, buildIpcd, buildSimpleIpc, hexOf, removeSegment, segmentName, textOf } from './helpers/ipc.js';
 
@@ -212,4 +212,96 @@ test('ipc: stopping right after start waits for catpanel-ipcd and still removes 
     assert.equal(result.unlinked, true);
     assert.equal(fs.existsSync(`/dev/shm/${name}`), false);
     removeSegment(name);
+});
+
+test('ipc: pacing spaces commands per peer, counts a command for every peer against each, and guards ring slot 0', () => {
+    const pace = { spacingMs: 1250, wrapGuardMs: 1250 };
+    const history = newSendHistory();
+    const delay = (target, now, nextSlot = 5) => pacingDelay(history, { target, nextSlot, now, ...pace });
+    assert.equal(delay(3, 0), 0);
+    assert.equal(delay(-1, 0), 0);
+    assert.equal(delay(3, 0, 0), 0, 'nothing sent yet');
+    recordSend(history, 3, 0, pace.spacingMs);
+    assert.equal(delay(3, 500), 750, 'same peer');
+    assert.equal(delay(4, 500), 0, 'another peer does not wait');
+    assert.equal(delay(-1, 500), 750, 'a command for every peer waits for each');
+    recordSend(history, -1, 1000, pace.spacingMs);
+    assert.equal(delay(4, 1500), 750, 'every peer got the broadcast');
+    assert.equal(delay(3, 1500), 750);
+    recordSend(history, 5, 2300, pace.spacingMs);
+    assert.equal(delay(6, 2400), 0);
+    assert.equal(delay(6, 2400, 0), 1150, 'slot 0 waits after the last command of any target');
+    assert.equal(delay(6, 3550, 0), 0);
+    recordSend(history, 6, 10000, pace.spacingMs);
+    assert.deepEqual([...history.byTarget.keys()], [6], 'old entries are dropped');
+    assert.equal(pacingDelay(newSendHistory(), { target: 1, nextSlot: 0, now: 5, spacingMs: 0, wrapGuardMs: 0 }), 0);
+});
+
+function cathookLike(name, friendid) {
+    return new Lines(IPCD, ['peer', name, '--friendid', String(friendid), '--read-interval-ms', '1000', '--lifo']);
+}
+
+async function waitAlive(server, id) {
+    for (let tries = 0; tries < 50; ++tries) {
+        if ((await server.query()).peers.some((entry) => entry.id === id && entry.heartbeat_age < 5))
+            return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`peer ${id} never showed up`);
+}
+
+test('ipc: with the default pacing, commands to one bot run in send order at a peer that reads like cathook (once a second, newest first)', async () => {
+    const name = segmentName('order');
+    const server = new IpcServer({ config: ipcConfig(name, { binary: IPCD }), log: quietLog });
+    let peer;
+    try {
+        await server.start();
+        peer = cathookLike(name, 7);
+        const { id } = await peer.next((line) => line.peer === 'ready');
+        await waitAlive(server, id);
+        const started = Date.now();
+        for (const text of ['echo first', 'echo second', 'echo third'])
+            await server.send(id, text);
+        assert.ok(Date.now() - started >= 2400, 'three commands to one peer take two spacings');
+        await peer.next((line) => line.peer === 'command' && textOf(line.text) === 'echo third', 5000);
+        const ran = peer.lines.filter((line) => line.peer === 'command').map((line) => textOf(line.text));
+        assert.deepEqual(ran, ['echo first', 'echo second'], 'run in send order (the third was taken above)');
+    } finally {
+        if (peer)
+            await peer.close('SIGTERM');
+        await server.stop({ unlink: true, force: true });
+        removeSegment(name);
+    }
+});
+
+test('ipc: across the ring wrap a cathook-like peer loses nothing, because slot 0 waits for its next read', async () => {
+    const name = segmentName('wrap');
+    const server = new IpcServer({ config: ipcConfig(name, { binary: IPCD, send_spacing_ms: 0 }), log: quietLog });
+    let slow;
+    let fast;
+    try {
+        await server.start();
+        fast = new Lines(IPCD, ['peer', name, '--friendid', '1']);
+        const { id: fastId } = await fast.next((line) => line.peer === 'ready');
+        slow = cathookLike(name, 2);
+        const { id: slowId } = await slow.next((line) => line.peer === 'ready');
+        await waitAlive(server, fastId);
+        await waitAlive(server, slowId);
+        let last = 0;
+        while (last < 508)
+            last = (await server.send(fastId, `echo filler ${last}`)).command_number;
+        assert.equal(last, 508);
+        const before = await server.send(slowId, 'echo before the wrap');
+        assert.equal(before.slot, 509);
+        const after = await server.send(slowId, 'echo after the wrap');
+        assert.equal(after.slot, 0);
+        await slow.next((line) => line.peer === 'command' && textOf(line.text) === 'echo after the wrap', 5000);
+        assert.deepEqual(slow.lines.filter((line) => line.peer === 'command').map((line) => textOf(line.text)), ['echo before the wrap']);
+    } finally {
+        for (const entry of [slow, fast])
+            if (entry)
+                await entry.close('SIGTERM');
+        await server.stop({ unlink: true, force: true });
+        removeSegment(name);
+    }
 });

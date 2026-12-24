@@ -167,10 +167,15 @@ test('catpanel ipc status, exec, exec-all and the old console protocol work agai
         assert.deepEqual(broken, { status: 'error', cmdid: 'undefined', error: broken.error });
         assert.ok(Number.isInteger(exit.exit));
         assert.equal(replies.length, 11, 'nothing after exit');
-        await sleep(500);
-        const gameLog = fs.readFileSync(path.join(dir, 'state', 'logs', 'b1.game.log'), 'utf8');
-        for (const text of ['say hello from cli', 'echo -dash', 'echo to everyone', 'echo from console ; say done'])
-            assert.ok(gameLog.includes(Buffer.from(text).toString('hex')), text);
+        const texts = ['say hello from cli', 'echo -dash', 'echo to everyone', 'echo from console ; say done'].map((text) => Buffer.from(text).toString('hex'));
+        let gameLog = '';
+        for (let tries = 0; tries < 60 && !texts.every((hex) => gameLog.includes(hex)); ++tries) {
+            await sleep(100);
+            gameLog = fs.readFileSync(path.join(dir, 'state', 'logs', 'b1.game.log'), 'utf8');
+        }
+        const positions = texts.map((hex) => gameLog.indexOf(hex));
+        assert.ok(positions.every((position) => position >= 0), 'every command reached the fake bot');
+        assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'and ran in the order the CLI sent them, although the fake bot reads like cathook');
     } finally {
         assert.equal(run('', 'stop').code, 0);
     }

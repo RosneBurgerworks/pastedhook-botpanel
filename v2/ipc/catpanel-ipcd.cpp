@@ -47,6 +47,8 @@ struct Options
     std::string persona = "catpanel-test-peer";
     long long friendid = 0;
     bool exit_with_parent = false;
+    long long read_interval_ms = 10;
+    bool lifo = false;
 };
 
 long long monotonic_ms()
@@ -854,6 +856,7 @@ int run_peer(Memory *memory, const Options &options)
     memory->peer_data[id].heartbeat = std::time(nullptr);
     emit("{\"peer\":\"ready\",\"id\":" + std::to_string(id) + ",\"pid\":" + std::to_string(self) + "}");
     long long next_beat = 0;
+    long long next_read = 0;
     while (!stop_requested)
     {
         if (options.exit_with_parent && getppid() != parent)
@@ -870,6 +873,13 @@ int run_peer(Memory *memory, const Options &options)
             user.heartbeat = std::time(nullptr);
             next_beat = now + 1000;
         }
+        if (now < next_read)
+        {
+            sleep_ms(10);
+            continue;
+        }
+        next_read = now + options.read_interval_ms;
+        std::vector<std::string> batch;
         for (unsigned slot = 0; slot < command_buffer; ++slot)
         {
             const Command &command = memory->commands[slot];
@@ -888,8 +898,12 @@ int run_peer(Memory *memory, const Options &options)
             }
             else
                 text = hex(command.cmd_data, sizeof command.cmd_data);
-            emit("{\"peer\":\"command\",\"id\":" + std::to_string(id) + ",\"number\":" + std::to_string(number) + ",\"slot\":" + std::to_string(slot) + ",\"type\":" + std::to_string(command.cmd_type) + ",\"sender\":" + std::to_string(command.sender) + ",\"target\":" + std::to_string(command.target_peer) + ",\"text\":\"" + text + "\"}");
+            batch.push_back("{\"peer\":\"command\",\"id\":" + std::to_string(id) + ",\"number\":" + std::to_string(number) + ",\"slot\":" + std::to_string(slot) + ",\"type\":" + std::to_string(command.cmd_type) + ",\"sender\":" + std::to_string(command.sender) + ",\"target\":" + std::to_string(command.target_peer) + ",\"text\":\"" + text + "\"}");
         }
+        if (options.lifo)
+            std::reverse(batch.begin(), batch.end());
+        for (const auto &line : batch)
+            emit(line);
         sleep_ms(10);
     }
     const bool locked = lock(memory, 1000);
@@ -984,7 +998,7 @@ int usage()
                  "usage: catpanel-ipcd serve <segment> [--dead-seconds N] [--sweep-ms N] [--lock-timeout-ms N] [--stuck-seconds N] [--no-break-stuck]\n"
                  "       catpanel-ipcd query <segment>\n"
                  "       catpanel-ipcd send <segment> <target|-1> <hex>\n"
-                 "       catpanel-ipcd peer <segment> [--persona NAME] [--friendid N] [--exit-with-parent]\n"
+                 "       catpanel-ipcd peer <segment> [--persona NAME] [--friendid N] [--exit-with-parent] [--read-interval-ms N] [--lifo]\n"
                  "       catpanel-ipcd layout\n");
     return 2;
 }
@@ -1002,19 +1016,22 @@ bool parse_options(int argc, char **argv, int first, Options &options)
             : arg == "--lock-timeout-ms" ? !value(1, 60000, options.lock_timeout_ms)
             : arg == "--stuck-seconds" ? !value(1, 86400, options.stuck_seconds)
             : arg == "--friendid" ? !value(0, 0xffffffffLL, options.friendid)
+            : arg == "--read-interval-ms" ? !value(1, 60000, options.read_interval_ms)
             : false)
             return false;
         if (arg == "--no-break-stuck")
             options.break_stuck = false;
         else if (arg == "--exit-with-parent")
             options.exit_with_parent = true;
+        else if (arg == "--lifo")
+            options.lifo = true;
         else if (arg == "--persona")
         {
             if (index + 1 >= argc)
                 return false;
             options.persona = argv[++index];
         }
-        else if (arg != "--dead-seconds" && arg != "--sweep-ms" && arg != "--lock-timeout-ms" && arg != "--stuck-seconds" && arg != "--friendid")
+        else if (arg != "--dead-seconds" && arg != "--sweep-ms" && arg != "--lock-timeout-ms" && arg != "--stuck-seconds" && arg != "--friendid" && arg != "--read-interval-ms")
             return false;
     }
     return true;

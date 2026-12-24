@@ -107,8 +107,8 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `ipc.lock_timeout_ms` | integer | `1000` |  | How long catpanel-ipcd tries to take the shared mutex before an operation fails (it polls and never sleeps on the lock). |
 | `ipc.stuck_lock_seconds` | integer | `30` |  | A shared mutex held this long by the same owner counts as stuck (its holder died or is stopped). |
 | `ipc.break_stuck_lock` | boolean | `true` |  | Release a stuck mutex, as cathook's ipc_fix_deadlock does by hand. Off: only report it. |
-| `ipc.send_spacing_ms` | integer | `5` |  | Minimum gap between two commands sent by the panel. |
-| `ipc.wrap_guard_ms` | integer | `1000` |  | Wait before a command that lands in ring slot 0, so every client has read the slots before it (clients scan the ring in slot order). |
+| `ipc.send_spacing_ms` | integer | `1250` |  | Minimum gap between two commands that reach the same peer; a command for every peer counts for each one. cathook reads IPC at most once a second and runs the commands of one read newest first, so two commands closer than that run in reverse. |
+| `ipc.wrap_guard_ms` | integer | `1250` |  | Wait after the previous command, whatever its target, before one that lands in ring slot 0, so every client has read the slots before it. Clients scan the ring in slot order and drop commands across the wrap, and cathook reads once a second. |
 | `ipc.query_interval_ms` | integer | `2000` |  | How often the daemon reads the peer table and matches peers to bots. |
 | `ipc.request_timeout_ms` | integer | `5000` |  | A catpanel-ipcd request taking longer restarts catpanel-ipcd (it adopts the segment, so peers stay connected). |
 | `ipc.timeout_seconds` | integer | `300` | CAT_IPC_TIMEOUT_SECONDS | Time for a launched TF2 to show up as an IPC peer before the bot is restarted. |

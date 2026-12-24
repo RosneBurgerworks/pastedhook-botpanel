@@ -46,7 +46,7 @@ if (env.CATPANEL_FAKE_IPCD && env.CATPANEL_FAKE_IPC !== '0') {
     } else {
         const friendid = env.CATPANEL_FAKE_IPC_FRIENDID ?? (/^[1-9][0-9]*$/.test(env.CAT_STEAMID32 || '') ? env.CAT_STEAMID32 : String(1000 + Number(env.CAT_BOT_ID || 0)));
         say(`fake tf_linux64: autoexec ${found.file} connects to ${found.name}`);
-        const peer = spawn(env.CATPANEL_FAKE_IPCD, ['peer', found.name, '--persona', `fake ${env.CAT_BOT_NAME}`, '--friendid', friendid, '--exit-with-parent'], { stdio: ['ignore', 'inherit', 'inherit'] });
+        const peer = spawn(env.CATPANEL_FAKE_IPCD, ['peer', found.name, '--persona', `fake ${env.CAT_BOT_NAME}`, '--friendid', friendid, '--exit-with-parent', '--read-interval-ms', '1000', '--lifo'], { stdio: ['ignore', 'inherit', 'inherit'] });
         peer.on('error', (error) => say(`fake tf_linux64: IPC peer failed: ${error.message}`));
     }
 }
