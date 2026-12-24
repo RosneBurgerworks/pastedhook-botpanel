@@ -224,3 +224,19 @@ test('Supervisor queues events dispatched from effect handlers and reports every
     assert.equal(describeState(supervisor.state, clock).state, 'steam_ready');
     assert.equal(describeState(supervisor.state, clock).steamid32, 7);
 });
+
+test('ipc_lost restarts a running bot as a counted failure and is ignored in any other state', () => {
+    const { state, log } = run([...toRunning, { type: 'ipc_lost', reason: 'IPC peer missing or stale for 181s' }]);
+    const last = log.at(-1);
+    assert.equal(last.state, 'stopping');
+    assert.match(state.reason, /^IPC lost: IPC peer missing or stale for 181s/);
+    assert.equal(state.failures.length, 1);
+    assert.ok(effectTypes(last).includes('kill:game:SIGTERM'));
+    for (const prefix of [toRunning.slice(0, 1), toRunning.slice(0, 5), toRunning.slice(0, 7)]) {
+        const before = run(prefix).state;
+        const after = run([...prefix, { type: 'ipc_lost', reason: 'x' }]).state;
+        assert.equal(after.name, before.name);
+        assert.equal(after.failures.length, before.failures.length);
+    }
+    assert.equal(run([{ type: 'ipc_lost', reason: 'x' }]).state.name, 'idle');
+});

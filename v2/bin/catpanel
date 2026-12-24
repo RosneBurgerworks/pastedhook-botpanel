@@ -12,12 +12,14 @@ import { pidAlive } from '../lib/display.js';
 import { formatRecord } from '../lib/log.js';
 import { VERSION } from '../lib/version.js';
 import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
+import { legacyQueryResult } from '../lib/ipc.js';
+import { createInterface } from 'node:readline';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
 const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
 
-const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-4)
+const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-5)
 
 usage: catpanel <command> [options]
 
@@ -37,6 +39,11 @@ commands:
   auth set-password     set the browser login password (prompt, or --stdin for the first line of stdin)
   auth status           show whether a password is set and how many browser sessions are live
   auth logout-all       end every browser session (the CLI token is not affected)
+  ipc status            show catpanel-ipcd and the IPC peers with the bot each belongs to (--json)
+  ipc exec <bN|id> CMD  run a console command on one bot (b<N>) or IPC peer id (a number, as the old exec)
+  ipc exec-all CMD      run a console command on every IPC peer
+  ipc console           old console protocol: JSON lines in, JSON lines out (query, squery, exec, exec_all, echo)
+  ipc unlock            release the shared mutex by hand (what cathook's ipc_fix_deadlock does)
 
 options:
   --config FILE         configuration file (default ${DEFAULT_CONFIG_PATH})
@@ -44,6 +51,7 @@ options:
   --dry-run             use fake steam, firejail, Xvfb and tf_linux64 from test/fake (state in ${DRY_RUN_STATE})
   --json                machine-readable output
   --foreground          with start: run the daemon in this process
+  --                    end of options (for ipc exec commands that start with -)
 `;
 
 function parseArgs(argv) {
@@ -51,6 +59,10 @@ function parseArgs(argv) {
     const valued = new Set(['--config', '--state-dir', '--hold', '--bot', '-n']);
     for (let index = 0; index < argv.length; ++index) {
         const arg = argv[index];
+        if (arg === '--') {
+            options.positional.push(...argv.slice(index + 1));
+            break;
+        }
         if (valued.has(arg)) {
             if (index + 1 >= argv.length)
                 throw new UsageError(`${arg} needs a value`);
@@ -105,15 +117,21 @@ function daemonInfo(config) {
     return { files, pid, info, token };
 }
 
-async function api(daemon, method, route) {
+async function api(daemon, method, route, payload = undefined, { raw = false } = {}) {
     if (!daemon.info)
         throw new Error(`daemon pid ${daemon.pid} has not published ${daemon.files.info} yet`);
+    const headers = daemon.token ? { authorization: `Bearer ${daemon.token}` } : {};
+    if (payload !== undefined)
+        headers['content-type'] = 'application/json';
     const response = await fetch(new URL(route, daemon.info.url), {
         method,
-        headers: daemon.token ? { authorization: `Bearer ${daemon.token}` } : {},
-        signal: AbortSignal.timeout(5000)
+        headers,
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000)
     });
     const body = await response.json().catch(() => ({}));
+    if (raw)
+        return { status: response.status, body };
     if (!response.ok)
         throw new Error(`${method} ${route}: HTTP ${response.status} ${body.error || ''}`.trim());
     return body;
@@ -420,6 +438,128 @@ async function commandAuth(options) {
     }
 }
 
+function ipcRows(view) {
+    const peers = view.snapshot?.peers ?? [];
+    return [['id', 'bot', 'pid', 'name', 'friendid', 'beat', 'server', 'map'], ...peers.map((peer) => [
+        peer.server ? `${peer.id}*` : peer.id, peer.bot ?? '-', peer.pid, peer.name || '-', peer.friendid || '-',
+        age(peer.heartbeat_age), peer.ingame?.server || '-', peer.ingame?.mapname || '-'
+    ])];
+}
+
+async function ipcConsole(daemon) {
+    const reply = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+    reply({ init: Math.floor(Date.now() / 1000) });
+    const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of lines) {
+        if (!line.trim())
+            continue;
+        let request;
+        let cmdid = 'undefined';
+        try {
+            request = JSON.parse(line);
+            if (!request || typeof request !== 'object' || typeof request.command !== 'string')
+                throw new Error('empty command');
+            if (request.cmdid !== undefined)
+                cmdid = request.cmdid;
+            const { command } = request;
+            if (command === 'exit' || command === 'quit') {
+                reply({ exit: Math.floor(Date.now() / 1000) });
+                break;
+            }
+            let result;
+            if (command === 'query') {
+                const view = await api(daemon, 'GET', '/api/ipc');
+                if (!view.snapshot)
+                    throw new Error('not connected to ipc server');
+                result = legacyQueryResult(view.snapshot, { ids: Array.isArray(request.ids) ? request.ids : null, skipEmpty: Boolean(request.skipEmpty) });
+            } else if (command === 'squery') {
+                const view = await api(daemon, 'GET', '/api/ipc');
+                if (!view.snapshot)
+                    throw new Error('not connected to ipc server');
+                result = { count: view.snapshot.peer_count, command_count: view.snapshot.command_count };
+            } else if (command === 'exec' || command === 'exec_all') {
+                if (command === 'exec' && request.target === undefined)
+                    throw new Error('undefined pid');
+                if (request.cmd === undefined)
+                    throw new Error('undefined command');
+                const sent = command === 'exec'
+                    ? await api(daemon, 'POST', '/api/ipc/exec', { target: request.target, cmd: request.cmd }, { raw: true })
+                    : await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: request.cmd }, { raw: true });
+                if (sent.status !== 200)
+                    throw new Error(sent.body.error || `HTTP ${sent.status}`);
+                result = {};
+            } else if (command === 'echo') {
+                result = { args: request };
+            } else if (command === 'connect' || command === 'disconnect') {
+                result = {};
+            } else if (command === 'kill') {
+                throw new Error('kill is not supported; use catpanel restart <bot>');
+            } else {
+                throw new Error('command not found');
+            }
+            reply({ status: 'success', cmdid, result });
+        } catch (error) {
+            reply({ status: 'error', cmdid, error: error.message });
+        }
+    }
+    return EXIT.ok;
+}
+
+async function commandIpc(options) {
+    const action = options.positional[1];
+    const { config } = resolve(options);
+    const daemon = daemonInfo(config);
+    if (!daemon.pid || !pidAlive(daemon.pid)) {
+        console.error(`catpanel is not running (runtime dir ${config.paths.runtime_dir}); the IPC server runs inside the daemon`);
+        return EXIT.notRunning;
+    }
+    const text = options.positional.slice(action === 'exec' ? 3 : 2).join(' ');
+    switch (action) {
+    case 'status': {
+        const view = await api(daemon, 'GET', '/api/ipc');
+        if (options.json) {
+            console.log(JSON.stringify(view, null, 2));
+            return EXIT.ok;
+        }
+        const server = view.server;
+        console.log(`catpanel-ipcd: ${server.state}${server.error ? ` (${server.error})` : ''}, segment /dev/shm/${server.segment}${server.pid ? `, pid ${server.pid}` : ''}${server.created === false ? ', adopted' : ''}`);
+        if (view.snapshot) {
+            const { snapshot } = view;
+            console.log(`peers ${snapshot.peers.filter((peer) => !peer.server).length}, commands ${snapshot.command_count}, mutex ${snapshot.pshared ? 'process-shared' : 'PRIVATE'}${snapshot.lock_busy_ms ? `, busy ${snapshot.lock_busy_ms} ms` : ''}${snapshot.lock_breaks ? `, broken ${snapshot.lock_breaks}x` : ''}`);
+            printTable(ipcRows(view));
+        }
+        return EXIT.ok;
+    }
+    case 'exec': {
+        const who = options.positional[2];
+        if (!who || !text)
+            throw new UsageError('ipc exec needs a bot (b<N>) or an IPC peer id, and a command');
+        const payload = /^b[0-9]+$/.test(who) ? { bot: who, cmd: text } : /^[0-9]+$/.test(who) ? { target: Number(who), cmd: text } : null;
+        if (!payload)
+            throw new UsageError(`${who} is neither b<N> nor an IPC peer id`);
+        const sent = await api(daemon, 'POST', '/api/ipc/exec', payload);
+        console.log(`sent to peer ${sent.target} as command ${sent.command_number} (${sent.bytes} bytes, type ${sent.type})`);
+        return EXIT.ok;
+    }
+    case 'exec-all': {
+        if (!text)
+            throw new UsageError('ipc exec-all needs a command');
+        const sent = await api(daemon, 'POST', '/api/ipc/exec_all', { cmd: text });
+        console.log(`sent to every peer as command ${sent.command_number} (${sent.bytes} bytes, type ${sent.type})`);
+        return EXIT.ok;
+    }
+    case 'unlock': {
+        const result = await api(daemon, 'POST', '/api/ipc/unlock');
+        console.log(result.was_locked ? 'the IPC mutex was locked and is released now' : 'the IPC mutex was not locked');
+        return EXIT.ok;
+    }
+    case 'console':
+        return ipcConsole(daemon);
+    default:
+        throw new UsageError('ipc needs status, exec, exec-all, console or unlock');
+    }
+}
+
 async function main(argv) {
     const options = parseArgs(argv);
     const command = options.positional[0];
@@ -437,6 +577,7 @@ async function main(argv) {
     case 'dry-run': return commandDryRun(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);
+    case 'ipc': return commandIpc(options);
     case 'version': console.log(VERSION); return EXIT.ok;
     default: throw new UsageError(`unknown command ${command}`);
     }

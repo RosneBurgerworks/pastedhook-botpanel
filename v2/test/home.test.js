@@ -57,8 +57,8 @@ test('bot home: TF2 overlay with per-bot tf/cfg, videoconfig and autoexec; the s
     assert.equal(fs.readlinkSync(path.join(overlay, 'tf/gameinfo.txt')), path.join(tf2, 'tf/gameinfo.txt'));
     assert.ok(fs.lstatSync(path.join(overlay, 'tf/cfg')).isDirectory(), 'tf/cfg is a real per-bot directory');
     assert.equal(fs.readlinkSync(path.join(overlay, 'tf/cfg/config_default.cfg')), path.join(tf2, 'tf/cfg/config_default.cfg'));
-    assert.equal(fs.readFileSync(path.join(overlay, 'tf/cfg/cat_autoexec.cfg'), 'utf8'), 'cat set custom.option 1\ncat_ipc_connect\ncat_load bot\n');
-    assert.equal(fs.readFileSync(path.join(overlay, 'tf/cfg/cat_autoexec_textmode.cfg'), 'utf8'), 'cat_ipc_connect\ncat_load bot\n');
+    assert.equal(fs.readFileSync(path.join(overlay, 'tf/cfg/cat_autoexec.cfg'), 'utf8'), 'cat set custom.option 1\ncat set settings.autosave false\ncat set ipc.server catpanel_ipc\ncat_ipc_connect\ncat_load bot\n');
+    assert.equal(fs.readFileSync(path.join(overlay, 'tf/cfg/cat_autoexec_textmode.cfg'), 'utf8'), 'cat set settings.autosave false\ncat set ipc.server catpanel_ipc\ncat_ipc_connect\ncat_load bot\n');
     assert.equal(fs.readFileSync(path.join(tf2, 'tf/cfg/cat_autoexec.cfg'), 'utf8'), before, 'shared cfg unchanged');
     assert.ok(videoconfigValid(fs.readFileSync(path.join(overlay, 'tf/videoconfig_linux.cfg'), 'utf8')));
     assert.ok(!fs.lstatSync(path.join(overlay, 'tf/videoconfig_linux.cfg')).isSymbolicLink());
@@ -107,4 +107,16 @@ test('videoconfig is byte-identical to the bot.js template', { skip: !fs.existsS
     const end = source.indexOf("].join('\\n');", start);
     const array = vm.runInNewContext(source.slice(start + 'const tf2_videoconfig_linux_template = '.length, end + 1));
     assert.equal(VIDEOCONFIG_LINUX, array.join('\n'));
+});
+
+test('autoexec: v2 segment lines go right before cat_ipc_connect, replace older ones, and the legacy name leaves the file alone', async () => {
+    const { withIpcServer, ipcSetupLines } = await import('../lib/home.js');
+    assert.deepEqual(ipcSetupLines('catpanel_ipc'), ['cat set settings.autosave false', 'cat set ipc.server catpanel_ipc']);
+    assert.deepEqual(ipcSetupLines('cathook_followbot_server'), []);
+    const shared = 'exec base\ncat set ipc.server somewhere_else\ncat set settings.autosave true\ncat_ipc_connect\ncat_load bot\n';
+    const once = withIpcServer(withRequiredLines(shared, ['cat_ipc_connect', 'cat_load bot']), 'catpanel_ipc');
+    assert.equal(once, 'exec base\ncat set settings.autosave false\ncat set ipc.server catpanel_ipc\ncat_ipc_connect\ncat_load bot\n');
+    assert.equal(withIpcServer(once, 'catpanel_ipc'), once);
+    assert.equal(withIpcServer('cat_load bot\n', 'catpanel_ipc'), 'cat_load bot\ncat set settings.autosave false\ncat set ipc.server catpanel_ipc\n');
+    assert.equal(withIpcServer(shared, 'cathook_followbot_server'), shared);
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 
 const env = process.env;
 const args = process.argv.slice(2);
@@ -16,6 +17,38 @@ say(`fake tf_linux64: -game ${after('-game')} -port ${after('-port')} +clientpor
 if (env.CATPANEL_FAKE_GAME_FATAL === '1') {
     say('AppFramework : Unable to load module engine.so!');
     process.exit(1);
+}
+function autoexecSegment() {
+    for (const file of ['tf/cfg/cat_autoexec_textmode.cfg', 'tf/cfg/cat_autoexec.cfg']) {
+        let lines;
+        try {
+            lines = fs.readFileSync(file, 'utf8').split('\n');
+        } catch {
+            continue;
+        }
+        const connect = lines.findIndex((line) => line.trim() === 'cat_ipc_connect');
+        if (connect < 0)
+            continue;
+        let name = 'cathook_followbot_server';
+        for (const line of lines.slice(0, connect)) {
+            const match = /^\s*cat\s+set\s+ipc\.server\s+(\S+)\s*$/.exec(line);
+            if (match)
+                name = match[1];
+        }
+        return { file, name };
+    }
+    return null;
+}
+if (env.CATPANEL_FAKE_IPCD && env.CATPANEL_FAKE_IPC !== '0') {
+    const found = autoexecSegment();
+    if (!found) {
+        say('fake tf_linux64: no cat_ipc_connect in the autoexec');
+    } else {
+        const friendid = env.CATPANEL_FAKE_IPC_FRIENDID ?? (/^[1-9][0-9]*$/.test(env.CAT_STEAMID32 || '') ? env.CAT_STEAMID32 : String(1000 + Number(env.CAT_BOT_ID || 0)));
+        say(`fake tf_linux64: autoexec ${found.file} connects to ${found.name}`);
+        const peer = spawn(env.CATPANEL_FAKE_IPCD, ['peer', found.name, '--persona', `fake ${env.CAT_BOT_NAME}`, '--friendid', friendid, '--exit-with-parent'], { stdio: ['ignore', 'inherit', 'inherit'] });
+        peer.on('error', (error) => say(`fake tf_linux64: IPC peer failed: ${error.message}`));
+    }
 }
 const crashMs = Number.parseInt(env.CATPANEL_FAKE_GAME_CRASH_AFTER_MS || '0', 10);
 if (crashMs > 0) {

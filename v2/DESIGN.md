@@ -121,9 +121,10 @@ A REST API under `/api/` for the CLI and the new UI (4.8), bound to 127.0.0.1 by
 **Parts**
 - `v2/ipc/catpanel-ipcd` (C++20, libc only, `make -C v2/ipc`) is the manager:
   - `serve <name>` creates the segment (0600, owned by the panel user; no root, no chmod) and initializes it as SimpleIPC's `InitManager` does. It takes peer slot 0 like the old server, so bots keep ids 1..N and `cat_autoexec_ipc_<id % chunks>` keeps its meaning. It heartbeats that slot and frees peers whose heartbeat is 10 s old, every 2 s.
-  - It talks to the daemon over stdin/stdout with a line protocol: `query`, `status`, `send <target> <hex>`, `unlock`, `exit [unlink]`. Strings travel hex-encoded, so the C++ side parses no JSON and handles no UTF-8.
-  - One-shot modes `query <name>` and `send <name> <target> <hex>` attach as a ghost peer, as the old `console` and `exec` did.
-- `lib/ipc.js` runs `serve` as a daemon child, restarts it, queues sends, decodes snapshots, matches peers to bots and feeds supervisor events.
+  - It talks to the daemon over stdin/stdout with a line protocol: `query`, `status`, `send <target> <hex>`, `sweep`, `unlock`, `exit [unlink]`, plus event lines (`lock_stuck`, `lock_broken`, `slot_claimed`, `slot_lost`, `magic_set`). Strings travel hex-encoded, so the C++ side parses no JSON and handles no UTF-8. `query` reads the table without the lock (clients write their slots without it anyway), so monitoring never contends with bots.
+  - A new segment is initialized under a temporary name and published with `renameat2(RENAME_NOREPLACE)`, so no client ever sees it half-initialized.
+  - One-shot modes `query <name>` and `send <name> <target> <hex>` attach as a ghost peer, as the old `console` and `exec` did. `peer <name>` is a client that behaves like cathook's (the dry run's stand-in for TF2, and a diagnostic); `layout` prints every size and offset.
+- `lib/ipc.js` runs `serve` as a child of the daemon and restarts it with backoff; the new process adopts the segment, so peers stay connected. On a clean daemon stop it exits and removes the segment when no peer is left. It also queues and paces sends, decodes snapshots, matches peers to bots and feeds supervisor events: a matched peer moves a bot from `game_starting` to `running` (replacing phase 3's alive probe), and `ipc_lost` restarts a running bot.
 - CLI: `catpanel ipc status | query [--json] | exec <bot|id> <cmd> | exec-all <cmd> | console`, through the daemon API. `console` speaks the old `console` JSON lines (`{"command":"query","cmdid":"1"}` → `{"status":"success","cmdid":"1","result":...}`), so scripts written for it keep working. The query result keeps the old field names.
 
 **Compatible fixes (no cathook change needed)**

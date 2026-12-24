@@ -162,7 +162,7 @@ test('the config.js defaults that bot.js combined with CAT_* match the v2 defaul
     const pairs = [
         ['gdb_crash_reports', config.game.gdb_crash_reports], ['steamwebhelper_cleanup', config.steam.webhelper.cleanup],
         ['steam_boot_concurrency', config.scheduler.steam_boot_concurrency], ['steam_boot_delay_seconds', config.scheduler.steam_boot_delay_seconds],
-        ['game_start_timeout_seconds', config.game.start_timeout_seconds], ['chunked_x_display_base', config.display.chunked.base],
+        ['chunked_x_display_base', config.display.chunked.base],
         ['chunked_x_display_bots_per_display', config.display.chunked.bots_per_display], ['chunked_x_display_max_displays', config.display.chunked.max_displays],
         ['chunked_x_display_max_clients', config.display.max_clients], ['per_bot_x_display', config.display.mode === 'per_bot'],
         ['game_low_priority', config.game.low_priority], ['game_fps_max', config.game.fps_max], ['game_sound', config.game.sound],

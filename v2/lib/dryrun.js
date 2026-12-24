@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import { pidAlive } from './display.js';
 
 export const V2_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const FAKE_DIR = path.join(V2_ROOT, 'test', 'fake');
+export const DRY_RUN_COMMAND = 'echo catpanel dry run && say hello from the panel';
 export const EXPECTED_PATH = Object.freeze(['idle', 'preparing', 'display', 'steam_starting', 'steam_ready', 'game_starting', 'running', 'stopping', 'idle']);
 
 function writeFile(file, body, mode = 0o644) {
@@ -31,6 +33,10 @@ function link(target, file) {
     }
     fs.rmSync(file, { force: true });
     fs.symlinkSync(target, file);
+}
+
+export function dryRunSegment(baseDir) {
+    return `catpanel_dry_${crypto.createHash('sha256').update(path.resolve(baseDir)).digest('hex').slice(0, 12)}`;
 }
 
 export function dryRunPassword(botId) {
@@ -59,7 +65,6 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
     writeFile(path.join(dirs.cathook, 'bin/libcathooktextmode.so'), 'fake cathook library for catpanel dry runs; the fake firejail renames LD_PRELOAD so it is never loaded\n');
     const accounts = Array.from({ length: Math.max(...botIds) }, (_, index) => `dryrun_bot${index + 1}:${dryRunPassword(index + 1)}`);
     writeFile(path.join(fake, 'accounts.txt'), `# made-up accounts for catpanel dry runs\n${accounts.join('\n')}\n`, 0o600);
-    writeFile(path.join(fake, 'shm/cathook_followbot_server'), 'fake IPC segment for catpanel dry runs\n');
     const socketDir = path.join(dirs.x11, '.X11-unix');
     fs.mkdirSync(socketDir, { recursive: true });
     fs.mkdirSync(dirs.jails, { recursive: true });
@@ -70,8 +75,8 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         display: { mode: 'per_bot', per_bot: { base: 4200 }, xvfb: path.join(FAKE_DIR, 'Xvfb'), socket_dir: socketDir, lock_dir: dirs.x11, start_timeout_seconds: 5 },
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },
         steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
-        game: { tf2_path: dirs.tf2, start_timeout_seconds: 2 },
-        ipc: { timeout_seconds: 30, segment: path.join(fake, 'shm/cathook_followbot_server') },
+        game: { tf2_path: dirs.tf2 },
+        ipc: { name: dryRunSegment(baseDir), timeout_seconds: 30, query_interval_ms: 250 },
         restart: { delays_seconds: [1, 2, 4] },
         log: { debug: true }
     }, overrides);
@@ -79,7 +84,8 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         CATPANEL_FAKE_ROOT: dirs.jails,
         CATPANEL_FAKE_X_SOCKET_DIR: socketDir,
         CATPANEL_FAKE_X_LOCK_DIR: dirs.x11,
-        CATPANEL_FAKE_STEAM_STEP_MS: String(steamStepMs)
+        CATPANEL_FAKE_STEAM_STEP_MS: String(steamStepMs),
+        CATPANEL_FAKE_IPCD: overrides.ipc?.binary ?? path.join(V2_ROOT, 'ipc', 'build', 'catpanel-ipcd')
     };
     return { config, env, dirs };
 }
@@ -113,6 +119,8 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         Object.values(runningStatus.pids).filter(Boolean).forEach((pid) => pids.add(pid));
         if (onRunning)
             await onRunning(bot, system);
+        if (runningStatus.ipc?.id > 0)
+            await system.ipc.send(runningStatus.ipc.id, DRY_RUN_COMMAND);
         await sleep(holdSeconds * 1000);
         bot.stop('dry run finished');
         await bot.waitFor('idle', 30000);
@@ -134,9 +142,13 @@ export async function runDryRun({ baseDir, botId = 1, holdSeconds = 3, echo = nu
         root_helper_calls_recorded: JSON.stringify(system.rootctl.calls.map((argv) => argv.slice(3))) === JSON.stringify([['netns-up', String(botId)], ['netns-down', String(botId)]]),
         display_socket_removed: !fs.existsSync(displaySocket),
         staged_preload_removed: !fs.readdirSync(path.join(config.paths.instances_dir, bot.name)).some((entry) => /^\.gl.{6}$/.test(entry)),
-        no_processes_left: [...pids].every((pid) => !pidAlive(pid))
+        no_processes_left: [...pids, runningStatus?.ipc?.pid].filter(Boolean).every((pid) => !pidAlive(pid)),
+        ipc_peer_matched: Boolean(runningStatus?.ipc?.id > 0 && /^IPC peer \d+/.test(runningStatus.reason ?? '')),
+        autoexec_names_segment: fileIncludes(status.logs.game, `connects to ${config.ipc.name}`),
+        ipc_exec_delivered: fileIncludes(status.logs.game, Buffer.from(DRY_RUN_COMMAND.replace(' && ', ' ; ')).toString('hex'))
     };
     await system.close();
+    checks.ipc_segment_removed = !fs.existsSync(path.join('/dev/shm', config.ipc.name));
     return {
         ok: !error && Object.values(checks).every(Boolean),
         error: error?.message ?? null,

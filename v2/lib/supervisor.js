@@ -187,6 +187,8 @@ export function step(state, event, policy) {
         return ACTIVE.has(state.name) ? fail(state, at, policy, `IPC inject failed: ${event.error}`) : unchanged(state);
     case 'x_client_cap':
         return ACTIVE.has(state.name) ? fail(state, at, policy, 'X server client limit reached') : unchanged(state);
+    case 'ipc_lost':
+        return state.name === 'running' ? fail(state, at, policy, `IPC lost: ${event.reason}`) : unchanged(state);
     case 'game_spawn_failed':
         return state.name === 'game_starting' ? fail(state, at, policy, `TF2 spawn failed: ${event.error}`) : unchanged(state);
     case 'game_ready':

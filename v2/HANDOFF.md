@@ -1,6 +1,6 @@
-# botpanel v2 — handoff after phases 1–4 (2026-12-24)
+# botpanel v2 — handoff after phases 1–5 (2026-12-24)
 
-Phases 1–4 of `DESIGN.md` are built in `v2/` and pass their checks. On 2026-12-24 the scope grew (the user: "i mean ui too and auth and rework ipc-server"): v2 also replaces `auth.js`, the browserify UI and `catbot-ipc-server-main`. `DESIGN.md` has the new sections 4.6–4.8, 7, and phases 4 (auth), 5 (IPC server) and 6 (web UI); the former phases 4–6 are now 7–9. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
+Phases 1–5 of `DESIGN.md` are built in `v2/` and pass their checks. On 2026-12-24 the scope grew (the user: "i mean ui too and auth and rework ipc-server"): v2 also replaces `auth.js`, the browserify UI and `catbot-ipc-server-main`. `DESIGN.md` has the new sections 4.6–4.8, 7, and phases 4 (auth), 5 (IPC server) and 6 (web UI); the former phases 4–6 are now 7–9. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
 
 ## Phase 4: authentication (2026-12-24)
 
@@ -34,6 +34,51 @@ Differences from the old `auth.js`, all deliberate:
 6. Rate limit: 10 failures per address per minute as before, plus 30 in total, and a blocked client costs no scrypt run.
 
 Not done in phase 4: the login page (phase 6); TLS (use an SSH tunnel, or `web.secure_cookies` behind an HTTPS proxy); the limiter lives in memory and starts empty after a restart; one operator password, no per-user accounts.
+
+## Phase 5: IPC server (2026-12-24)
+
+| file | what it does |
+|---|---|
+| `ipc/layout.hpp` | The SimpleIPC/cathook shared-memory layout without boost (2,203,264 bytes); every size and offset is a `static_assert`. |
+| `ipc/catpanel-ipcd.cpp`, `ipc/Makefile` | The manager: C++20, libc only, `make -C v2/ipc` (the tests build it too).<br>`serve <name>` initializes a new segment under a temporary name exactly as `InitManager` does, except that the mutex is process-shared, publishes it with `renameat2(RENAME_NOREPLACE)`, takes slot 0, heartbeats and sweeps dead peers. It adopts an existing segment that is a regular file owned by this user with the exact size, and refuses one that another live `catpanel-ipcd` manages.<br>Line protocol `query`, `status`, `send`, `sweep`, `unlock`, `exit [unlink [force]]` with hex strings, plus event lines. It locks only with `trylock` polling; a lock held 30 s by one owner is reported and (by default) released. Long commands go into per-slot pool regions behind block headers with null links.<br>One-shot `query` and `send` (ghost), `peer` (a client that behaves like cathook's; the dry run's TF2 stand-in), `layout`. |
+| `ipc/test/layout-probe.cpp`, `ipc/test/simpleipc-peer.cpp` | Built by the tests with boost against cathook's own header (`~/pastedhook/external/simple-ipc/include`, read-only; else the copy in `catbot-ipc-server-main`, or `CATPANEL_SIMPLEIPC_INCLUDE`). The probe prints the same 67 keys as `catpanel-ipcd layout`; the peer is a real SimpleIPC client with cathook's two command handlers. |
+| `lib/ipc.js` | Command rules from `console.cpp` (" && " → " ; ", type 3 from 63 bytes, at most 4,047), snapshot decoding, the old console's query format, `/proc` reading, peer-to-bot matching, the readiness and loss tracker, and `IpcServer`: supervises `serve`, FIFO requests with timeouts, restarts with backoff (the new process adopts the segment), paced sends with the wrap guard, a 2 s drain before a clean stop. |
+| `lib/system.js`, `lib/runner.js`, `lib/supervisor.js` | The system starts `catpanel-ipcd` and reads the peer table every `ipc.query_interval_ms`. A peer is matched to the bot whose Steam or TF2 process tree has a process with the peer's start time and, as last `NSpid` entry, its pid. A matched peer sends `game_ready` (`game_starting → running`, reason `IPC peer <id> (<name>)`); the phase 3 alive probe is gone. New event `ipc_lost` (no identity for `ipc.identity_timeout_seconds`, or missing or stale for `ipc.missing_hard_limit_seconds`) restarts a running bot as a counted failure. `prepare` waits up to 10 s for the IPC server and refuses without it. |
+| `lib/home.js` | Autoexec: `cat set settings.autosave false` and `cat set ipc.server <ipc.name>` right before `cat_ipc_connect`; older lines for those two settings are dropped. Unchanged when `ipc.name` is `cathook_followbot_server`. |
+| `lib/daemon.js` | `GET /api/ipc` (server state, snapshot, the bot of each peer), `POST /api/ipc/exec` (`{bot}` or `{target}`), `POST /api/ipc/exec_all`, `POST /api/ipc/unlock`; `/api/state` has `ipc`. Command text is never logged, only target and length (a `connect … ; password …` line would be a credential). |
+| `bin/catpanel` | `ipc status [--json]`, `ipc exec <bN\|id> CMD`, `ipc exec-all CMD`, `ipc console`, `ipc unlock`; `--` ends options. |
+| config | `ipc.segment` became `ipc.name` (default `catpanel_ipc`). New: `ipc.binary`, `ipc.dead_seconds`, `ipc.sweep_ms`, `ipc.lock_timeout_ms`, `ipc.stuck_lock_seconds`, `ipc.break_stuck_lock`, `ipc.send_spacing_ms`, `ipc.wrap_guard_ms`, `ipc.query_interval_ms`, `ipc.request_timeout_ms`. `game.start_timeout_seconds` is gone: `bot.js` used it to wait for TF2 in the process table, so `CAT_GAME_START_TIMEOUT_SECONDS` is now obsolete. 112 keys; legacy table: 79 mapped, 4 emitted, 2 deferred, 15 dropped, 5 obsolete. |
+
+Tested with `node --test v2/test` → tests 127 / pass 127 / fail 0, about 16.5 s, twice in a row; afterwards no `catpanel_*` segment in `/dev/shm` and no test process left. Every IPC test uses a throwaway segment name (`catpanel_test_*`, `catpanel_dry_*`); none touched `cathook_followbot_server`.
+- `ipcd.test.js` (9):
+  - the layout equals cathook's header in all 67 values;
+  - a new segment is byte-checked: 0600, magic, `__kind` with the process-shared bit, server in slot 0, the other slots free, the pool's zeroth block, no temp file left;
+  - a real SimpleIPC client connects as id 1, and receives short, long (type 3), targeted and broadcast commands and a 4,047-byte one, while 4,048 bytes, NUL, the server slot and dead targets are refused;
+  - **a SimpleIPC client that reuses the slot of a v2 long command** (510 sends later) frees it without crashing, and the mutex stays free;
+  - **the old bug reproduced:** a 70-character SimpleIPC send dies with SIGSEGV holding the mutex; `catpanel-ipcd` reports `lock_stuck`, refuses sends as busy, `unlock` recovers; with breaking on, `lock_broken` comes after 1 s and new clients can connect again;
+  - sweep after `--dead-seconds`, and SimpleIPC resurrecting its slot after SIGCONT;
+  - adoption after a clean exit and after SIGKILL (slot 0 reclaimed), the command count kept, a second live server refused, `exit unlink` keeping a segment with a live peer;
+  - symlink, wrong size, hard link and bad names refused;
+  - one-shot ghost `query`/`send`, the `peer` mode, `exit unlink force`.
+- `ipc.test.js` (9): command rules, snapshot decoding (bad UTF-8 → U+FFFD), the old query format field by field, `/proc` parsing (a comm with spaces and parentheses), matching (same jail pid in two jails, same start time with different jail pids, freshest of two slots), the readiness and loss tracker. `IpcServer` pacing: 520 commands with a 300 ms wrap guard arrive all, once and in order at the native peer **and at the real SimpleIPC client**. Restart after SIGKILL adopts with peers kept; a missing binary fails with the build hint; stopping right after start still removes the segment.
+- `dryrun.test.js` and `catpanel dry-run`: 13 checks, the four new ones `ipc_peer_matched`, `autoexec_names_segment`, `ipc_exec_delivered`, `ipc_segment_removed`. The log shows `state game_starting -> running` with reason `IPC peer 1 (fake b1)`; without the binary the bot does not start Steam (`IPC server not ready: … make -C v2/ipc`).
+- `cli.test.js` (+1, against a dry-run daemon): `ipc status` (table and `--json`), `ipc exec b1 …`, `ipc exec <id> -- echo -dash`, `ipc exec-all`, 409 for a bot without a peer, and `ipc console` fed the old JSON lines (query with skipEmpty, squery, exec, wrong target, missing cmd, echo, kill, an unknown command, bad JSON, exit) with the old answers; every sent text is found in the fake TF2's game log.
+- `supervisor.test.js` (+1, `ipc_lost`), `home.test.js` (+1, autoexec lines).
+
+Differences from `catbot-ipc-server-main`, all deliberate:
+1. It runs as the panel user with a 0600 segment: no root, no `chmod 666`.
+2. Its own segment `catpanel_ipc`, named in the autoexec, so it runs beside the old server, which keeps `cathook_followbot_server`.
+3. Process-shared mutex; `trylock` polling; stuck-lock report and release.
+4. Long commands bypass `CatMemoryPool`.
+5. Send pacing and the wrap guard.
+6. Adoption across restarts and atomic creation. A clean daemon stop removes the segment after a 2 s drain, since every v2 bot is stopped by then.
+7. `query` reads the table without the lock (the old console took it).
+8. No `kill` (restart the bot instead).
+9. Slot 0 is the server's, as before, so bot ids stay 1..N.
+
+Not done in phase 5; phase 7 must verify:
+- real cathook against `catpanel-ipcd`: `cat set ipc.server` taking effect before `cat_ipc_connect`; no new file in cathook's `configs/autosaves/`; matching through firejail's PID namespace (`NSpid`); the friend id arriving within `ipc.identity_timeout_seconds`;
+- `jail.private_dev` with ipc-inject and the v2 segment name (the inject binds the whole `/dev/shm`, so it should work).
 
 ## Phases 1–3 (2026-12-23)
 
@@ -108,17 +153,19 @@ Not done in phase 4: the login page (phase 6); TLS (use an SSH tunnel, or `web.s
 
 ## Findings about the old panel (not changed, it is outside `v2/`)
 
+- **IPC (measured 2026-12-24 with throwaway segments; the live one was never touched):** a send of 63 characters or more through SimpleIPC (`SendMessage` → `CatMemoryPool::alloc`) kills the sender with SIGSEGV while it holds the mutex, and the mutex stays locked (`try_lock` fails). So the old console or `exec`/`exec_all` with a long command, or cathook's own `ipc_exec`/`ipc_exec_all`/`ipc_sync_all`, leave the IPC locked for every peer: new bots hang in `cat_ipc_connect` and the old server's sweep blocks until someone runs `ipc_fix_deadlock` in a bot console. The panel's direct-command route reaches this with any long command typed in the old UI. Also: `InitManager` never constructs the mutex (`__kind` is 0, private), and clients scan the command ring in slot order (DESIGN 4.7 and 7).
+
 - `ensure_host_ipc_export` runs as root `chmod 0666 /dev/shm/cathook_followbot_server` (chmod follows symlinks, and `/dev/shm` is world-writable, so any local process can point that name at a file of its choice before the IPC server creates it) and `mount --bind` onto `/opt/cathook/ipc/cathook_followbot_server`, a path inside `/opt/cathook`, which is owned by the panel user and writable from inside every bot jail (`--read-write=/opt/cathook`). A process running as that user, including a compromised TF2 in a jail, could swap that path for a symlink to a root-owned file and have root mount the user-writable segment over it. v2's `ipc-inject` avoids both. Worth hardening in the old panel while it still runs as root.
 
 ## Not done from phases 1–3, and what the first real run (phase 7) must settle
 
 - `ipc-inject` (only with `jail.private_dev`) is tested without root: the helper's dry-run output and the in-jail script's logic under fake commands. The real `firejail --join-filesystem` as root has not run; verify it in phase 7 if `private_dev` is wanted.
-- No IPC client yet (phase 5): `running` comes from the alive probe (item 13). The old `/dev/dri` export (`ensure_host_dri_export`, errors ignored, unused by textmode's llvmpipe) is not ported.
+- IPC: done in phase 5; `running` now comes from the matched IPC peer, not the alive probe of item 13. The old `/dev/dri` export (`ensure_host_dri_export`, errors ignored, unused by textmode's llvmpipe) is not ported.
 - Shared mounts `/opt/catbot-shared-steam` and `/opt/steamapps` are assumed to exist (the old panel creates them as root on start; `catpanel setup` is phase 9). Check with `mountpoint` before the first run.
 - Not verified on real firejail: that it passes the caller's environment (`CATPANEL_STEAM_*`) into the sandbox, and that SIGTERM to the firejail process group stops the sandboxed Steam and TF2 (otherwise use `firejail --shutdown=b<N>`).
 - To verify on the real Steam client: whether `-login <user>` with cached credentials works after the first login, so the password can be left out of the jailed argv too; setup should recommend `hidepid` on `/proc`.
 - Not ported yet: TF2 `launch_mode` `steam`, navmesh sync, steamwebhelper cleanup, login-UI timeout, VGUI version warning, SDK64 repair, `ldd` dependency check, the Steam `--reset` path (builder and golden test exist, not wired), clearing old Steam logs before start, adopting Steam/TF2 after a daemon restart (only Xvfb is adopted), the scheduler (lanes, boot concurrency, waves).
-- Config keys defined for later phases and not read by phases 1–3 code: `scheduler.start_delay_seconds`, `scheduler.steam_boot_concurrency`, `scheduler.steam_boot_delay_seconds`, `network.require_vpn`, `steam.steamapps_source`, `steam.vgui_target_version`, `steam.webhelper.cleanup`, `steam.webhelper.cleanup_seconds`, `steam.logged_in_game_delay_seconds`, `steam.login_ui_timeout_seconds`, `game.gdb_crash_reports`, `ipc.stale_seconds`, `ipc.identity_timeout_seconds`, `ipc.missing_hard_limit_seconds`; `steam.overlay_dir` is only used for the link (the helper has the path built in); `game.launch_mode` only allows `direct`.
+- Config keys defined for later phases and not read by phases 1–3 code: `scheduler.start_delay_seconds`, `scheduler.steam_boot_concurrency`, `scheduler.steam_boot_delay_seconds`, `network.require_vpn`, `steam.steamapps_source`, `steam.vgui_target_version`, `steam.webhelper.cleanup`, `steam.webhelper.cleanup_seconds`, `steam.logged_in_game_delay_seconds`, `steam.login_ui_timeout_seconds`, `game.gdb_crash_reports` (the three `ipc.*` limits that were here are read since phase 5); `steam.overlay_dir` is only used for the link (the helper has the path built in); `game.launch_mode` only allows `direct`.
 - The bot id fixes the account line, jail name, netns `catbotns<N>`, veth subnet and ports, exactly as in the old panel, so v2 must not run a bot id the old panel is running.
 - Real launches are off until phase 7: `bots.real_launch` is false, and the daemon answers 409 to a real `restart`.
 
@@ -129,12 +176,12 @@ Not done in phase 4: the login page (phase 6); TLS (use an SSH tunnel, or `web.s
 - Account generations (`accounts<N>.txt`).
 - Bot quota fill (`max_concurrent_bots`, `/api/quota`, `/api/concurrent`).
 
-## Next: phase 5 (IPC server), then the first real one-bot run (phase 7, user present)
+## Next: phase 6 (web UI), then the first real one-bot run (phase 7, user present)
 
-Phase 5 builds `catpanel-ipcd` and the IPC peer probe that replaces the alive probe (DESIGN 4.7); phase 6 the UI. For phase 7, the Steam log watcher must be checked against real Steam output. Then, with the user:
+Phase 6 builds the UI on the phase 4 auth and the phase 5 IPC API (DESIGN 4.8). For phase 7, the Steam log watcher must be checked against real Steam output. Then, with the user:
 
 1. The user installs the helper and its sudoers rule (v2 never runs sudo itself):
    `sudo install -o root -g root -m 0755 v2/helper/catpanel-root /usr/local/libexec/catpanel-root`, and with `sudo visudo -f /etc/sudoers.d/catpanel` the line `sunny ALL=(root) NOPASSWD: /usr/local/libexec/catpanel-root`.
 2. `~/.config/catpanel/config.json`: `web.port` 7656, `bots.real_launch` true, `paths.accounts_file` pointing at a file whose line N is the test account, `network.uplink` set to the VPN interface if the default route is not it. Check with `v2/bin/catpanel config check`.
 3. Stop the old panel's bot b<N> (or the old panel), then `v2/bin/catpanel start`, `v2/bin/catpanel restart b<N>`, and watch `v2/bin/catpanel status` and `v2/bin/catpanel logs b<N>`.
-4. Start `catbot-ipc-server` first (`ipc.segment` must exist). Pass when: b<N> reaches `running` through the logged states; `ps -eo args | grep -F firejail` shows no password; the Steam logon OK line is in `<logs>/b<N>.steam.log`; TF2 runs with cathook and appears as an IPC peer; `v2/bin/catpanel stop` leaves the bot `idle` with no firejail, Steam or TF2 process left, its Xvfb gone and `ip netns list` without `catbotns<N>`.
+4. `make -C v2/ipc` first; the daemon starts `catpanel-ipcd` on `/dev/shm/catpanel_ipc` itself, and the old server keeps running on its own segment. Pass when: b<N> reaches `running` through the logged states; `ps -eo args | grep -F firejail` shows no password; the Steam logon OK line is in `<logs>/b<N>.steam.log`; TF2 runs with cathook, appears as an IPC peer matched to b<N> (`v2/bin/catpanel ipc status`), and `v2/bin/catpanel ipc exec b<N> echo hi` shows up in its console; `v2/bin/catpanel stop` leaves the bot `idle` with no firejail, Steam or TF2 process left, its Xvfb gone and `ip netns list` without `catbotns<N>`.

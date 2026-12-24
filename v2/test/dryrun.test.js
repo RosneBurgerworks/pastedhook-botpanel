@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runDryRun, createDryRunEnvironment, EXPECTED_PATH } from '../lib/dryrun.js';
-import { validateConfig } from '../lib/config.js';
+import { mergeConfig, validateConfig } from '../lib/config.js';
 import { createBotSystem } from '../lib/system.js';
 import { pidAlive } from '../lib/display.js';
+import { buildIpcd } from './helpers/ipc.js';
+
+buildIpcd();
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-dry-'));
 
@@ -27,11 +30,11 @@ test('dry run: one fake bot goes idle -> ... -> running and back to idle on stop
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
 
-function system(baseDir, { login, extraEnv = {} } = {}) {
+function system(baseDir, { login, extraEnv = {}, overrides = {} } = {}) {
     const environment = createDryRunEnvironment(baseDir, { botIds: [1] });
     if (login)
         fs.writeFileSync(environment.config.paths.accounts_file, `${login}:made-up-password\n`);
-    const config = validateConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } });
+    const config = validateConfig(mergeConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } }, overrides));
     return createBotSystem({ config, mode: 'dry', extraEnv: { ...environment.env, ...extraEnv } });
 }
 
@@ -163,14 +166,13 @@ test('jail.private_dev: ipc-inject runs through the root helper after the Steam 
     fs.rmSync(baseDir, { recursive: true, force: true });
 });
 
-test('a missing IPC segment keeps the bot from starting Steam, as in bot.js', async () => {
+test('without a running IPC server the bot does not start Steam, as bot.js refused without the segment', async () => {
     const baseDir = tmp();
-    const bots = system(baseDir);
-    fs.rmSync(bots.config.ipc.segment);
+    const bots = system(baseDir, { overrides: { ipc: { binary: path.join(baseDir, 'missing', 'catpanel-ipcd') } } });
     const bot = bots.runner(1);
     bot.start('no ipc');
     await bot.waitFor('backoff', 10000);
-    assert.match(bot.state.reason, /IPC segment .* is missing; start catbot-ipc-server first/);
+    assert.match(bot.state.reason, /IPC server not ready: .*catpanel-ipcd does not exist; build it with make -C v2\/ipc/);
     assert.equal(bot.raw.steam.file && fs.existsSync(bot.raw.steam.file) ? fs.readFileSync(bot.raw.steam.file, 'utf8').includes('steam spawn') : false, false, 'Steam never spawned');
     bot.stop();
     await bots.close();

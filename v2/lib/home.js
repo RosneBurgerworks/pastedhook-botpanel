@@ -8,6 +8,7 @@ export const STEAM_LOCAL_DIRS = Object.freeze(['appcache', 'config', 'logs', 'pa
 const STEAM_SKIP = new Set([...STEAM_LOCAL_DIRS, 'registry.vdf', 'steamapps', 'steamapps_old']);
 const AUTOEXEC_FILES = Object.freeze(['cat_autoexec.cfg', 'cat_autoexec_textmode.cfg']);
 export const AUTOEXEC_LINES = Object.freeze(['cat_ipc_connect', 'cat_load bot']);
+export const LEGACY_IPC_SEGMENT = 'cathook_followbot_server';
 
 export const VIDEOCONFIG_LINUX = [
     '"videoconfig"',
@@ -153,7 +154,21 @@ export function withRequiredLines(body, lines) {
     return next.endsWith('\n') ? next : next + '\n';
 }
 
-export function ensureAutoexec({ cfgDir, sharedCfgDir, home }) {
+export function ipcSetupLines(ipcName) {
+    return ipcName && ipcName !== LEGACY_IPC_SEGMENT ? ['cat set settings.autosave false', `cat set ipc.server ${ipcName}`] : [];
+}
+
+export function withIpcServer(body, ipcName) {
+    const setup = ipcSetupLines(ipcName);
+    if (!setup.length)
+        return body;
+    const lines = body.replace(/\s*$/, '').split('\n').filter((line) => !/^\s*cat\s+set\s+(?:ipc\.server|settings\.autosave)(?:\s|$)/.test(line));
+    const connect = lines.findIndex((line) => /^\s*cat_ipc_connect\s*$/.test(line));
+    lines.splice(connect >= 0 ? connect : lines.length, 0, ...setup);
+    return lines.join('\n').replace(/^\n+/, '') + '\n';
+}
+
+export function ensureAutoexec({ cfgDir, sharedCfgDir, home, ipcName = LEGACY_IPC_SEGMENT }) {
     ensureDirectory(cfgDir, home);
     let linked = 0;
     if (fs.existsSync(sharedCfgDir)) {
@@ -176,7 +191,7 @@ export function ensureAutoexec({ cfgDir, sharedCfgDir, home }) {
         } else if (fs.existsSync(path.join(sharedCfgDir, name))) {
             body = fs.readFileSync(path.join(sharedCfgDir, name), 'utf8');
         }
-        writeIfChanged(file, withRequiredLines(body, AUTOEXEC_LINES));
+        writeIfChanged(file, withIpcServer(withRequiredLines(body, AUTOEXEC_LINES), ipcName));
     }
     return { linked };
 }
@@ -185,7 +200,7 @@ export function tf2InstallReady(dir) {
     return fs.existsSync(path.join(dir, 'tf_linux64'));
 }
 
-export function prepareTf2Overlay({ sharedTf2, overlay, home, log }) {
+export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEGACY_IPC_SEGMENT }) {
     if (!tf2InstallReady(sharedTf2))
         return { ready: false, reason: `shared TF2 install ${sharedTf2} has no tf_linux64` };
     ensureDirectory(overlay, home);
@@ -205,9 +220,9 @@ export function prepareTf2Overlay({ sharedTf2, overlay, home, log }) {
         }
     }
     ensureVideoconfig(path.join(overlayTf, 'videoconfig_linux.cfg'), home);
-    ensureAutoexec({ cfgDir: path.join(overlayTf, 'cfg'), sharedCfgDir: path.join(sharedTf, 'cfg'), home });
+    ensureAutoexec({ cfgDir: path.join(overlayTf, 'cfg'), sharedCfgDir: path.join(sharedTf, 'cfg'), home, ipcName });
     const ready = tf2InstallReady(overlay);
-    log('info', `TF2 overlay ${ready ? 'ready' : 'incomplete'} at ${overlay} (shared install ${sharedTf2}); autoexec: ${AUTOEXEC_LINES.join(' + ')}`);
+    log('info', `TF2 overlay ${ready ? 'ready' : 'incomplete'} at ${overlay} (shared install ${sharedTf2}); autoexec: ${[...ipcSetupLines(ipcName), ...AUTOEXEC_LINES].join(' + ')}`);
     return { ready, reason: ready ? null : `TF2 overlay ${overlay} is incomplete` };
 }
 
@@ -236,7 +251,7 @@ export function prepareBotHome(config, botId, { log = () => {} } = {}) {
         steam = prepareSteamOverlayLink({ merged: path.join(config.steam.overlay_dir, botName(botId), 'merged'), steamRoot, home, log });
     let tf2 = { ready: false, reason: 'game.tf2_overlay is off' };
     if (config.game.tf2_overlay)
-        tf2 = prepareTf2Overlay({ sharedTf2: config.game.tf2_path, overlay: tf2OverlayPath(home), home, log });
+        tf2 = prepareTf2Overlay({ sharedTf2: config.game.tf2_path, overlay: tf2OverlayPath(home), home, log, ipcName: config.ipc.name });
     else
         ensureVideoconfig(path.join(home, 'videoconfig_linux.cfg'), home);
     return {

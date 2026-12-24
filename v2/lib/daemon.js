@@ -6,6 +6,7 @@ import { pidAlive } from './display.js';
 import { botIdFromName } from './paths.js';
 import { VERSION } from './version.js';
 import { createWeb } from './web.js';
+import { IpcError, prepareCommand } from './ipc.js';
 
 export function runtimeFiles(config) {
     const dir = config.paths.runtime_dir;
@@ -47,13 +48,60 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     let shuttingDown = null;
 
     const health = () => ({ ok: !shuttingDown, service: 'catpanel', version: VERSION, pid: process.pid, mode, uptime_seconds: Math.round((Date.now() - started) / 1000), bots: system.summary() });
-    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bots: [...system.runners.values()].map((bot) => bot.status()), displays: system.displays.status() });
+    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bots: [...system.runners.values()].map((bot) => bot.status()), displays: system.displays.status(), ipc: system.ipc.describe() });
+
+    async function ipcView() {
+        const owners = new Map();
+        for (const bot of system.runners.values()) {
+            const id = bot.status().ipc?.id;
+            if (id !== undefined && id !== null)
+                owners.set(id, bot.name);
+        }
+        const snapshot = system.ipc.state === 'ready' ? await system.ipc.query() : null;
+        return { server: system.ipc.describe(), snapshot: snapshot && { ...snapshot, peers: snapshot.peers.map((peer) => ({ ...peer, bot: owners.get(peer.id) ?? null })) } };
+    }
+
+    async function ipcSend(target, cmd, label) {
+        try {
+            prepareCommand(cmd);
+            const result = await system.ipc.send(target, cmd);
+            system.log.info(`IPC ${label}`, { target, bytes: result.bytes, command_number: result.command_number });
+            return { status: 200, body: { ok: true, target, command_number: result.command_number, type: result.type, bytes: result.bytes } };
+        } catch (error) {
+            if (error instanceof IpcError)
+                return { status: error.status, body: { error: error.message } };
+            throw error;
+        }
+    }
+
+    function ipcExec(body) {
+        if (body.bot !== undefined) {
+            const botId = botIdFromName(String(body.bot)) ?? (/^[0-9]{1,3}$/.test(String(body.bot)) ? Number.parseInt(body.bot, 10) : null);
+            if (!botId || botId < 1 || botId > 200)
+                return { status: 400, body: { error: `invalid bot ${body.bot}` } };
+            const id = system.runners.get(botId)?.status().ipc?.id;
+            if (!id)
+                return { status: 409, body: { error: `b${botId} has no IPC peer` } };
+            return ipcSend(id, body.cmd, 'exec');
+        }
+        if (!Number.isSafeInteger(body.target) || body.target < 0)
+            return { status: 400, body: { error: 'give bot (b<N>) or target (an IPC peer id); use exec_all for every peer' } };
+        return ipcSend(body.target, body.cmd, 'exec');
+    }
     const routes = [
         { method: 'GET', path: /^\/api\/health$/, access: 'public', handler: () => ({ body: health() }) },
         { method: 'GET', path: /^\/api\/state$/, access: 'user', handler: () => ({ body: state() }) },
         { method: 'GET', path: /^\/api\/list$/, access: 'user', handler: () => ({ body: state().bots }) },
         { method: 'POST', path: /^\/api\/bot\/([^/]+)\/restart$/, access: 'user', handler: (ctx) => botAction(ctx.match[1], 'restart') },
         { method: 'POST', path: /^\/api\/bot\/([^/]+)\/terminate$/, access: 'user', handler: (ctx) => botAction(ctx.match[1], 'terminate') },
+        { method: 'GET', path: /^\/api\/ipc$/, access: 'user', handler: async () => ({ body: await ipcView() }) },
+        { method: 'POST', path: /^\/api\/ipc\/exec$/, access: 'user', handler: (ctx) => ipcExec(ctx.body) },
+        { method: 'POST', path: /^\/api\/ipc\/exec_all$/, access: 'user', handler: (ctx) => ipcSend(-1, ctx.body.cmd, 'exec_all') },
+        { method: 'POST', path: /^\/api\/ipc\/unlock$/, access: 'user', handler: async () => {
+            const result = await system.ipc.unlock();
+            system.log.warn(`IPC mutex unlock requested over the API (was locked: ${result.was_locked})`);
+            return { body: result };
+        } },
         { method: 'POST', path: /^\/api\/shutdown$/, access: 'user', handler: () => {
             setImmediate(() => shutdown('shutdown requested over the API'));
             return { status: 202, body: { ok: true, stopping: system.runners.size } };

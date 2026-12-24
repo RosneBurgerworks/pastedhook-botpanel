@@ -6,6 +6,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { buildIpcd } from './helpers/ipc.js';
+import { dryRunSegment } from '../lib/dryrun.js';
+
+buildIpcd();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(here, '../bin/catpanel');
@@ -99,5 +103,77 @@ test('catpanel auth set-password --stdin stores only an scrypt hash (0600); stat
     assert.equal(noTty.code, 2);
     assert.match(noTty.stderr, /--stdin/);
     assert.equal(run('', 'auth', 'bogus').code, 2);
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('catpanel ipc status, exec, exec-all and the old console protocol work against a dry-run daemon', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-cli-ipc-'));
+    const where = ['--dry-run', '--state-dir', dir];
+    const run = (input, ...args) => {
+        const result = spawnSync(process.execPath, [cli, ...where, ...args], { encoding: 'utf8', input, env: { PATH: process.env.PATH, HOME: os.homedir() }, timeout: 60000 });
+        return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+    };
+    assert.equal(run('', 'ipc', 'status').code, 3, 'no daemon');
+    assert.equal(run('', 'start').code, 0);
+    try {
+        let peer = null;
+        const deadline = Date.now() + 30000;
+        while (!peer && Date.now() < deadline) {
+            const view = JSON.parse(run('', 'ipc', 'status', '--json').stdout || '{}');
+            peer = view.snapshot?.peers.find((entry) => entry.bot === 'b1') ?? null;
+            if (!peer)
+                await sleep(200);
+        }
+        assert.ok(peer, 'b1 has an IPC peer');
+        assert.equal(peer.name, 'fake b1');
+        const table = run('', 'ipc', 'status');
+        assert.match(table.stdout, /catpanel-ipcd: ready, segment \/dev\/shm\/catpanel_dry_[0-9a-f]{12}/);
+        assert.match(table.stdout, /mutex process-shared/);
+        assert.match(table.stdout, new RegExp(`\\n${peer.id} +b1 `));
+        assert.match(run('', 'ipc', 'exec', 'b1', 'say', 'hello', 'from', 'cli').stdout, new RegExp(`sent to peer ${peer.id} as command \\d+ \\(18 bytes, type 1\\)`));
+        assert.match(run('', 'ipc', 'exec', String(peer.id), '--', 'echo', '-dash').stdout, /sent to peer/);
+        assert.match(run('', 'ipc', 'exec-all', 'echo', 'to', 'everyone').stdout, /sent to every peer/);
+        const missing = run('', 'ipc', 'exec', 'b7', 'say', 'x');
+        assert.equal(missing.code, 1);
+        assert.match(missing.stderr, /HTTP 409 b7 has no IPC peer/);
+        assert.equal(run('', 'ipc', 'exec', 'bogus', 'x').code, 2);
+        const consoleInput = [
+            { command: 'query', cmdid: '1', skipEmpty: true },
+            { command: 'squery', cmdid: '2' },
+            { command: 'exec', cmdid: '3', target: peer.id, cmd: 'echo from console && say done' },
+            { command: 'exec', cmdid: '4', target: 200, cmd: 'echo nobody' },
+            { command: 'exec_all', cmdid: '5' },
+            { command: 'echo', cmdid: '6', x: 1 },
+            { command: 'kill', cmdid: '7', pid: 1 },
+            { command: 'nope', cmdid: '8' }
+        ].map((entry) => JSON.stringify(entry)).join('\n') + '\nnot json\n{"command":"exit"}\n{"command":"squery","cmdid":"never"}\n';
+        const consoleRun = run(consoleInput, 'ipc', 'console');
+        assert.equal(consoleRun.code, 0, consoleRun.stderr);
+        const replies = consoleRun.stdout.trim().split('\n').map((line) => JSON.parse(line));
+        assert.ok(Number.isInteger(replies[0].init));
+        const [query, squery, exec, wrong, noCommand, echo, kill, unknown, broken, exit] = replies.slice(1);
+        assert.equal(query.status, 'success');
+        assert.equal(query.cmdid, '1');
+        assert.equal(query.result[String(peer.id)].name, 'fake b1');
+        assert.equal(query.result[String(peer.id)].ts_queue_started, 0);
+        assert.equal(Object.values(query.result).some((entry) => entry.dead), false, 'skipEmpty');
+        assert.ok(squery.result.count >= 2 && squery.result.command_count >= 3);
+        assert.deepEqual(exec, { status: 'success', cmdid: '3', result: {} });
+        assert.deepEqual(wrong, { status: 'error', cmdid: '4', error: 'peer 200 is not connected' });
+        assert.deepEqual(noCommand, { status: 'error', cmdid: '5', error: 'undefined command' });
+        assert.deepEqual(echo.result.args, { command: 'echo', cmdid: '6', x: 1 });
+        assert.match(kill.error, /not supported/);
+        assert.deepEqual(unknown, { status: 'error', cmdid: '8', error: 'command not found' });
+        assert.deepEqual(broken, { status: 'error', cmdid: 'undefined', error: broken.error });
+        assert.ok(Number.isInteger(exit.exit));
+        assert.equal(replies.length, 11, 'nothing after exit');
+        await sleep(500);
+        const gameLog = fs.readFileSync(path.join(dir, 'state', 'logs', 'b1.game.log'), 'utf8');
+        for (const text of ['say hello from cli', 'echo -dash', 'echo to everyone', 'echo from console ; say done'])
+            assert.ok(gameLog.includes(Buffer.from(text).toString('hex')), text);
+    } finally {
+        assert.equal(run('', 'stop').code, 0);
+    }
+    assert.equal(fs.existsSync(path.join('/dev/shm', dryRunSegment(dir))), false, 'segment removed on stop');
     fs.rmSync(dir, { recursive: true, force: true });
 });

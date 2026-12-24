@@ -5,6 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { runDaemon, runtimeFiles } from '../lib/daemon.js';
+import { buildIpcd } from './helpers/ipc.js';
+
+buildIpcd();
 import { createDryRunEnvironment } from '../lib/dryrun.js';
 import { mergeConfig, validateConfig } from '../lib/config.js';
 import { revokeAllSessions, setPassword } from '../lib/auth.js';

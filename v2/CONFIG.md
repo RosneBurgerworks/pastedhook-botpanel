@@ -96,16 +96,25 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `game.gdb_crash_reports` | boolean | `false` | CAT_GDB_CRASH_REPORTS | Attach gdb backtraces to crash reports (phase 8). |
 | `game.port_base` | integer | `30000` | CAT_GAME_PORT_BASE | Port block of bot 0; bot N uses base + N*stride: -port, tv_port = +1, clientport +2 .. +stride-1. |
 | `game.port_stride` | integer | `10` | CAT_GAME_PORT_STRIDE | Ports per bot. |
-| `game.start_timeout_seconds` | integer | `20` | CAT_GAME_START_TIMEOUT_SECONDS | Seconds for the TF2 process to appear after launch. |
 | `game.dxvk_log_level` | string | `"none"` | CAT_DXVK_LOG_LEVEL | DXVK_LOG_LEVEL in textmode. |
 | `game.lavapipe_icd` | path | `"/usr/share/vulkan/icd.d/lvp_icd.json"` | CAT_LAVAPIPE_VK_ICD | Vulkan ICD forced in textmode when the file exists. |
 | `game.attach_delay_seconds` | integer | `0` | CATHOOK_ATTACH_DELAY_SECONDS | CATHOOK_ATTACH_DELAY_SECONDS for TF2. |
 | `game.library` | path | derived |  | cathook library staged as the TF2 preload. Default: first existing of <cathook_root>/bin/libcathooktextmode.so, libcathook-textmode.so (textmode) or libcathook.so. |
-| `ipc.segment` | path | `"/dev/shm/cathook_followbot_server"` |  | Shared-memory segment of catbot-ipc-server. A bot is not started while it is missing, as in bot.js. |
+| `ipc.name` | string | `"catpanel_ipc"` |  | Shared-memory segment /dev/shm/<name> that catpanel-ipcd manages. Bots get cat set ipc.server <name> before cat_ipc_connect in their autoexec, so v2 runs beside the old server on cathook_followbot_server. With cathook_followbot_server itself the autoexec is left as bot.js wrote it. |
+| `ipc.binary` | path | derived |  | catpanel-ipcd executable (make -C v2/ipc). Default v2/ipc/build/catpanel-ipcd. |
+| `ipc.dead_seconds` | integer | `10` |  | Heartbeat age after which catpanel-ipcd frees a peer slot; SimpleIPC uses 10. |
+| `ipc.sweep_ms` | integer | `2000` |  | How often catpanel-ipcd frees dead peer slots, as the old server did every 2 s. |
+| `ipc.lock_timeout_ms` | integer | `1000` |  | How long catpanel-ipcd tries to take the shared mutex before an operation fails (it polls and never sleeps on the lock). |
+| `ipc.stuck_lock_seconds` | integer | `30` |  | A shared mutex held this long by the same owner counts as stuck (its holder died or is stopped). |
+| `ipc.break_stuck_lock` | boolean | `true` |  | Release a stuck mutex, as cathook's ipc_fix_deadlock does by hand. Off: only report it. |
+| `ipc.send_spacing_ms` | integer | `5` |  | Minimum gap between two commands sent by the panel. |
+| `ipc.wrap_guard_ms` | integer | `1000` |  | Wait before a command that lands in ring slot 0, so every client has read the slots before it (clients scan the ring in slot order). |
+| `ipc.query_interval_ms` | integer | `2000` |  | How often the daemon reads the peer table and matches peers to bots. |
+| `ipc.request_timeout_ms` | integer | `5000` |  | A catpanel-ipcd request taking longer restarts catpanel-ipcd (it adopts the segment, so peers stay connected). |
 | `ipc.timeout_seconds` | integer | `300` | CAT_IPC_TIMEOUT_SECONDS | Time for a launched TF2 to show up as an IPC peer before the bot is restarted. |
-| `ipc.stale_seconds` | integer | `45` | CAT_IPC_STALE_SECONDS | IPC heartbeat age that counts as stale (phase 5). |
-| `ipc.identity_timeout_seconds` | integer | `60` | CAT_IPC_IDENTITY_TIMEOUT_SECONDS | Restart when the IPC peer has no identity this long (phase 5). |
-| `ipc.missing_hard_limit_seconds` | integer | `180` | CAT_IPC_MISSING_HARD_LIMIT_SECONDS | Restart when the IPC peer is missing this long (phase 5). |
+| `ipc.stale_seconds` | integer | `45` | CAT_IPC_STALE_SECONDS | A matched peer whose heartbeat is older than this counts as missing. |
+| `ipc.identity_timeout_seconds` | integer | `60` | CAT_IPC_IDENTITY_TIMEOUT_SECONDS | Restart a running bot whose IPC peer has had no Steam friend id this long; 0 disables. |
+| `ipc.missing_hard_limit_seconds` | integer | `180` | CAT_IPC_MISSING_HARD_LIMIT_SECONDS | Restart a running bot whose IPC peer has been missing or stale this long; 0 disables. |
 | `log.debug` | boolean | `false` | CAT_DEBUG_INJECTION | Write debug records (launch details, preload paths) to the structured logs. |
 | `log.max_bytes` | integer | `10485760` |  | Size at which a log file is rotated to <name>.1. |
 | `log.keep` | integer | `5` |  | Rotated generations kept per log file. |
@@ -144,7 +153,7 @@ Every `CAT_*` name that `catbot-ipc-web-panel-main/forever/bot.js` and `start` c
 | `CAT_GAME_PORT_BASE` | mapped | `game.port_base` |  |
 | `CAT_GAME_PORT_STRIDE` | mapped | `game.port_stride` |  |
 | `CAT_GAME_SOUND` | mapped | `game.sound` |  |
-| `CAT_GAME_START_TIMEOUT_SECONDS` | mapped | `game.start_timeout_seconds` |  |
+| `CAT_GAME_START_TIMEOUT_SECONDS` | obsolete |  | bot.js waited this long for the TF2 process to show up in the process table. v2 spawns TF2 itself and sees its exit at once; readiness waits for the IPC peer (ipc.timeout_seconds). |
 | `CAT_GAME_WINDOW_OPTIONS` | mapped | `game.window_options` |  |
 | `CAT_GDB_CRASH_REPORTS` | mapped | `game.gdb_crash_reports` |  |
 | `CAT_INSTALL_XPRA_REPO` | dropped |  | xpra package installation in start; v2 does not install or manage xpra. |

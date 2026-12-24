@@ -11,11 +11,17 @@ import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLi
 import { createRawLog } from './log.js';
 import { lineSplitter, tailFiles } from './tail.js';
 import { botName } from './paths.js';
+import { ipcPolicy, summarizePeer, trackIpc } from './ipc.js';
 
 export class BotRunner extends EventEmitter {
-    constructor({ botId, config, displays, rootctl, logger, mode = 'real', extraEnv = {}, now = Date.now, prepareHome = prepareBotHome }) {
+    constructor({ botId, config, displays, rootctl, logger, ipc = null, mode = 'real', extraEnv = {}, now = Date.now, prepareHome = prepareBotHome }) {
         super();
         this.prepareHome = prepareHome;
+        this.ipc = ipc;
+        this.ipcPolicy = ipcPolicy(config);
+        this.ipcTrack = null;
+        this.ipcPeer = null;
+        this.gameKey = null;
         this.botId = botId;
         this.name = botName(botId);
         this.config = config;
@@ -76,6 +82,7 @@ export class BotRunner extends EventEmitter {
         return {
             ...describeState(this.state, this.now()),
             pids: { steam: this.children.steam?.pid ?? null, game: this.children.game?.pid ?? null },
+            ipc: summarizePeer(this.ipcPeer),
             home: this.home?.home ?? null,
             logs: { structured: this.logger.file, steam: this.raw.steam.file, game: this.raw.game.file }
         };
@@ -197,8 +204,9 @@ export class BotRunner extends EventEmitter {
         }
         if (!this.home.steamReady)
             throw new Error(this.home.steamReason || 'bot Steam root is not ready');
-        if (!fs.existsSync(this.config.ipc.segment))
-            throw new Error(`IPC segment ${this.config.ipc.segment} is missing; start catbot-ipc-server first`);
+        const ipc = this.ipc ? await this.ipc.waitReady() : { ok: false, error: 'no IPC server configured' };
+        if (!ipc.ok)
+            throw new Error(`IPC server not ready: ${ipc.error}`);
         if (this.config.network.isolate)
             await this.rootctl.netnsUp(this.botId, this.config.network.uplink);
         this.logger.info(`prepared ${this.home.home}`, { account: account.login, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript) });
@@ -316,17 +324,16 @@ export class BotRunner extends EventEmitter {
                 fatal = line;
         });
         this.children.game = child;
-        const readyMs = this.config.game.start_timeout_seconds * 1000;
-        const probe = setTimeout(() => {
-            if (this.children.game === child && this.state.attempt === attempt)
-                this.dispatch({ type: 'game_ready', source: `TF2 alive for ${readyMs / 1000}s (process probe; IPC readiness arrives in phase 5)`, attempt });
-        }, readyMs);
+        this.gameKey = `${attempt}:${child.pid}`;
+        this.gameAttempt = attempt;
         child.on('error', (error) => this.logger.error(`TF2 spawn error: ${error.message}`));
         child.on('exit', (code, signal) => {
-            clearTimeout(probe);
             splitter.flush();
-            if (this.children.game === child)
+            if (this.children.game === child) {
                 this.children.game = null;
+                this.gameKey = null;
+                this.ipcPeer = null;
+            }
             this.logger.info(`TF2 exited`, { pid: child.pid, code, signal, fatal });
             this.dispatch({ type: 'game_exited', code, signal, attempt });
         });
@@ -361,6 +368,26 @@ export class BotRunner extends EventEmitter {
         if (this.config.steam.seed_mode === 'overlay' && this.home)
             await this.rootctl.overlayUmount(this.name);
         this.logger.debug('released display, network and staged preload');
+    }
+
+    processRoots() {
+        return [this.children.steam?.pid, this.children.game?.pid].filter(Boolean);
+    }
+
+    observeIpc(peer, now = this.now()) {
+        const gameKey = this.children.game ? this.gameKey : null;
+        this.ipcPeer = gameKey ? peer ?? null : null;
+        const before = this.ipcTrack;
+        const { track, ready, lost } = trackIpc(this.ipcTrack, { now, gameKey, peer: this.ipcPeer, policy: this.ipcPolicy });
+        this.ipcTrack = track;
+        if (peer && gameKey && (!before || before.gameKey !== gameKey || !before.readyAt))
+            this.logger.info(`IPC peer ${peer.id} matched`, { pid: peer.host_pid, name: peer.name, friendid: peer.friendid });
+        if (ready)
+            this.dispatch({ type: 'game_ready', source: ready, attempt: this.gameAttempt });
+        if (lost) {
+            this.logger.warn(lost);
+            this.dispatch({ type: 'ipc_lost', reason: lost, attempt: this.gameAttempt });
+        }
     }
 
     close() {

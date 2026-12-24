@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runDaemon, runtimeFiles } from '../lib/daemon.js';
+import { buildIpcd } from './helpers/ipc.js';
+
+buildIpcd();
 import { createDryRunEnvironment } from '../lib/dryrun.js';
 import { validateConfig } from '../lib/config.js';
 
