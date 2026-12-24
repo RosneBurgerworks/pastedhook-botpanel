@@ -59,7 +59,7 @@ Optional, if everything above passed:
 6. Kill TF2 (`kill -SEGV <tf2 pid>`): b1 must back off, restart and reach `running` again, with the failure counted.
 7. Measure whether `-login <user>` without the password logs in on the second start (DESIGN 4.3). If it does, an option can leave the password out of the jailed argv too.
 
-First attempts, 2026-12-24 (details in HANDOFF.md, "Phase 7 run, first attempts"): setup, the checks, `steamapps-mount`, `netns-up` and the Steam login all worked for real; TF2 then exited 134 for lack of `~/.steam/sdk64/steamclient.so`, which `bot.js` used to copy in and v2 now copies too. The run continues from step 3 with the fixed code.
+First attempts, 2026-12-24 (details in HANDOFF.md, "Phase 7 run, first attempts"): setup, the checks, `steamapps-mount`, `netns-up` and the Steam login all worked for real; TF2 then exited 134 for lack of `~/.steam/sdk64/steamclient.so`, which `bot.js` used to copy in and v2 now copies too. After the fix and a daemon restart, b1 reached `running` on its first attempt and met every pass criterion above while running (HANDOFF.md has the timings and results). Left: step 5 (stop and cleanup check), and the optional steps 6 and 7.
 
 ## 5. Abort and cleanup, at any point
 
