@@ -65,7 +65,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
     fs.mkdirSync(dirs.jails, { recursive: true });
     const config = mergeConfig({
         paths: { state_dir: dirs.state, cathook_root: dirs.cathook, accounts_file: path.join(fake, 'accounts.txt') },
-        web: { port: 0 },
+        web: { port: 0, auth_file: path.join(dirs.state, 'auth.json') },
         bots: { autostart: botIds, kill_grace_seconds: 3 },
         display: { mode: 'per_bot', per_bot: { base: 4200 }, xvfb: path.join(FAKE_DIR, 'Xvfb'), socket_dir: socketDir, lock_dir: dirs.x11, start_timeout_seconds: 5 },
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },

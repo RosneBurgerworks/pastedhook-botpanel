@@ -10,7 +10,14 @@
   },
   "web": {
     "bind": "127.0.0.1",
-    "port": 7656
+    "port": 7656,
+    "auth_file": "~/.config/catpanel/auth.json",
+    "sessions_file": null,
+    "session_idle_minutes": 720,
+    "session_max_hours": 168,
+    "allowed_hosts": [],
+    "secure_cookies": false,
+    "login_attempts_per_minute": 10
   },
   "bots": {
     "autostart": [],

@@ -11,12 +11,13 @@ import { createDryRunEnvironment, runDryRun } from '../lib/dryrun.js';
 import { pidAlive } from '../lib/display.js';
 import { formatRecord } from '../lib/log.js';
 import { VERSION } from '../lib/version.js';
+import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
 const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
 
-const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-3)
+const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-4)
 
 usage: catpanel <command> [options]
 
@@ -33,6 +34,9 @@ commands:
   config docs           print every key and the CAT_* mapping as markdown (CONFIG.md)
   config legacy         print how every CAT_* variable maps to configuration keys
   config example        print config.example.json
+  auth set-password     set the browser login password (prompt, or --stdin for the first line of stdin)
+  auth status           show whether a password is set and how many browser sessions are live
+  auth logout-all       end every browser session (the CLI token is not affected)
 
 options:
   --config FILE         configuration file (default ${DEFAULT_CONFIG_PATH})
@@ -56,7 +60,7 @@ function parseArgs(argv) {
             if (!valued.has(name))
                 throw new UsageError(`unknown option ${name}`);
             options[name.replace(/^-+/, '')] = value;
-        } else if (['--dry-run', '--json', '--foreground', '--keep', '--help', '-h'].includes(arg)) {
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h'].includes(arg)) {
             options[arg.replace(/^-+/, '')] = true;
         } else if (arg.startsWith('-')) {
             throw new UsageError(`unknown option ${arg}`);
@@ -324,6 +328,98 @@ function commandConfig(options) {
     }
 }
 
+function readSecret(prompt) {
+    const input = process.stdin;
+    process.stderr.write(prompt);
+    input.setRawMode(true);
+    input.setEncoding('utf8');
+    input.resume();
+    return new Promise((resolvePromise, reject) => {
+        let value = '';
+        const finish = (error) => {
+            input.off('data', onData);
+            input.setRawMode(false);
+            input.pause();
+            process.stderr.write('\n');
+            if (error)
+                reject(error);
+            else
+                resolvePromise(value);
+        };
+        const onData = (chunk) => {
+            for (const char of chunk) {
+                if (char === '\r' || char === '\n')
+                    return finish();
+                if (char === '\u0003' || (char === '\u0004' && !value))
+                    return finish(new Error('cancelled'));
+                if (char === '\u007f' || char === '\b')
+                    value = [...value].slice(0, -1).join('');
+                else if (char >= ' ')
+                    value += char;
+            }
+        };
+        input.on('data', onData);
+    });
+}
+
+async function readFirstStdinLine() {
+    const chunks = [];
+    for await (const chunk of process.stdin)
+        chunks.push(chunk);
+    return Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0];
+}
+
+async function commandAuth(options) {
+    const action = options.positional[1];
+    const { config } = resolve(options);
+    const file = config.web.auth_file;
+    switch (action) {
+    case 'set-password': {
+        let password;
+        if (options.stdin) {
+            password = await readFirstStdinLine();
+        } else {
+            if (!process.stdin.isTTY)
+                throw new UsageError('no terminal to prompt on; pipe the password in with --stdin');
+            password = await readSecret('New panel password: ');
+            if (password !== await readSecret('Repeat it: ')) {
+                console.error('catpanel: the two passwords differ; nothing changed');
+                return EXIT.usage;
+            }
+        }
+        const problem = passwordProblem(password);
+        if (problem) {
+            console.error(`catpanel: ${problem}; nothing changed`);
+            return EXIT.usage;
+        }
+        await setPassword(file, password);
+        console.log(`password set (scrypt hash in ${file}); browser sessions from before are logged out`);
+        return EXIT.ok;
+    }
+    case 'status': {
+        const auth = readAuthFile(file);
+        const store = new SessionStore({
+            file: config.web.sessions_file,
+            idleMs: config.web.session_idle_minutes * 60000,
+            maxMs: config.web.session_max_hours * 3600000,
+            generation: () => auth.generation
+        });
+        const status = { auth_file: file, password_set: Boolean(auth.password), updated_at: auth.updated_at, live_sessions: store.count(), sessions_file: config.web.sessions_file };
+        if (options.json)
+            console.log(JSON.stringify(status, null, 2));
+        else
+            console.log(`password: ${status.password_set ? `set (${status.updated_at ?? 'unknown time'})` : 'not set; run catpanel auth set-password'}\nauth file: ${file}\nlive browser sessions: ${status.live_sessions}`);
+        return EXIT.ok;
+    }
+    case 'logout-all':
+        revokeAllSessions(file);
+        console.log('every browser session is logged out; the CLI token is unchanged');
+        return EXIT.ok;
+    default:
+        throw new UsageError('auth needs set-password, status or logout-all');
+    }
+}
+
 async function main(argv) {
     const options = parseArgs(argv);
     const command = options.positional[0];
@@ -340,6 +436,7 @@ async function main(argv) {
     case 'logs': return commandLogs(options);
     case 'dry-run': return commandDryRun(options);
     case 'config': return commandConfig(options);
+    case 'auth': return commandAuth(options);
     case 'version': console.log(VERSION); return EXIT.ok;
     default: throw new UsageError(`unknown command ${command}`);
     }

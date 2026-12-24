@@ -177,7 +177,7 @@ export class BotRunner extends EventEmitter {
 
     async prepare() {
         if (this.mode !== 'dry' && !this.config.bots.real_launch)
-            throw new Error('real launches are disabled (bots.real_launch is false until the supervised phase 4 run)');
+            throw new Error('real launches are disabled (bots.real_launch is false until the supervised first real run, phase 7)');
         const accounts = readAccounts(this.config.paths.accounts_file);
         const account = accountForBot(accounts, this.botId);
         if (!account)
@@ -319,7 +319,7 @@ export class BotRunner extends EventEmitter {
         const readyMs = this.config.game.start_timeout_seconds * 1000;
         const probe = setTimeout(() => {
             if (this.children.game === child && this.state.attempt === attempt)
-                this.dispatch({ type: 'game_ready', source: `TF2 alive for ${readyMs / 1000}s (process probe; IPC readiness arrives in phase 4)`, attempt });
+                this.dispatch({ type: 'game_ready', source: `TF2 alive for ${readyMs / 1000}s (process probe; IPC readiness arrives in phase 5)`, attempt });
         }, readyMs);
         child.on('error', (error) => this.logger.error(`TF2 spawn error: ${error.message}`));
         child.on('exit', (code, signal) => {

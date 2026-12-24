@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SECRET_KEY = /pass(word)?|secret|token|credential/i;
+const SECRET_KEY = /pass(word)?|secret|token|credential|cookie|authorization|csrf/i;
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
 export function redact(value, depth = 0) {

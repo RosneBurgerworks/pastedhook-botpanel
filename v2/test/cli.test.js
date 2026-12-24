@@ -67,3 +67,37 @@ test('catpanel start --dry-run, status, stop: the fake bot reaches running and t
     assert.match(logs.stdout, /state stopping -> idle/);
     fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('catpanel auth set-password --stdin stores only an scrypt hash (0600); status and logout-all work; weak input changes nothing', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-cli-auth-'));
+    const authFile = path.join(dir, 'conf', 'auth.json');
+    const configFile = path.join(dir, 'config.json');
+    fs.writeFileSync(configFile, JSON.stringify({ paths: { state_dir: path.join(dir, 'state') }, web: { auth_file: authFile } }));
+    const run = (input, ...args) => {
+        const result = spawnSync(process.execPath, [cli, ...args, '--config', configFile], { encoding: 'utf8', input, env: { PATH: process.env.PATH, HOME: os.homedir() }, timeout: 60000 });
+        return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+    };
+    assert.match(run('', 'auth', 'status').stdout, /not set/);
+    const weak = run('short\n', 'auth', 'set-password', '--stdin');
+    assert.equal(weak.code, 2);
+    assert.match(weak.stderr, /at least 8 characters; nothing changed/);
+    assert.equal(fs.existsSync(authFile), false);
+    const set = run('a long cli password\nignored second line\n', 'auth', 'set-password', '--stdin');
+    assert.equal(set.code, 0, set.stderr);
+    assert.equal(set.stdout.includes('a long cli password'), false);
+    assert.equal(fs.statSync(authFile).mode & 0o777, 0o600);
+    const stored = fs.readFileSync(authFile, 'utf8');
+    assert.equal(stored.includes('a long cli password'), false);
+    assert.equal(JSON.parse(stored).password.algorithm, 'scrypt');
+    assert.equal(JSON.parse(stored).generation, 1);
+    const status = JSON.parse(run('', 'auth', 'status', '--json').stdout);
+    assert.equal(status.password_set, true);
+    assert.equal(status.live_sessions, 0);
+    assert.equal(run('', 'auth', 'logout-all').code, 0);
+    assert.equal(JSON.parse(fs.readFileSync(authFile, 'utf8')).generation, 2);
+    const noTty = run('', 'auth', 'set-password');
+    assert.equal(noTty.code, 2);
+    assert.match(noTty.stderr, /--stdin/);
+    assert.equal(run('', 'auth', 'bogus').code, 2);
+    fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -15,12 +15,19 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `paths.accounts_file` | path | `"~/.config/catpanel/accounts.txt"` |  | Steam accounts, one login:password per line, # starts a comment; bot N uses the N-th account. Read at launch, never logged, never put on a command line. |
 | `web.bind` | string | `"127.0.0.1"` | CAT_IPC_BIND | Address the HTTP API listens on. The old panel listened on 0.0.0.0. |
 | `web.port` | integer | `7655` | CAT_IPC_PORT | HTTP API port; 0 picks a free port (written to <runtime_dir>/daemon.json). 7655 is the old panel's port, so use another one while both run. |
+| `web.auth_file` | path | `"~/.config/catpanel/auth.json"` |  | scrypt hash of the operator password (mode 0600), written by catpanel auth set-password. No file means browser login is refused; the CLI keeps working with the bearer token. |
+| `web.sessions_file` | path | derived |  | Browser sessions, stored as SHA-256 of the cookie value so a daemon restart keeps people logged in. Default <state_dir>/sessions.json. |
+| `web.session_idle_minutes` | integer | `720` |  | A browser session ends after this long without a request. |
+| `web.session_max_hours` | integer | `168` |  | A browser session ends this long after login, used or not. |
+| `web.allowed_hosts` | string[] | `[]` |  | Extra Host names (with or without :port) the panel answers to, for access through a LAN name or address. Loopback names and the bind address are always allowed; any other Host gets 421, which blocks DNS rebinding. |
+| `web.secure_cookies` | boolean | `false` |  | Mark the session cookie Secure. Turn on only behind an HTTPS proxy: browsers drop Secure cookies over plain http. |
+| `web.login_attempts_per_minute` | integer | `10` |  | Failed logins allowed per client address per minute (three times this in total) before 429. The old panel allowed 10 per address. |
 | `bots.autostart` | integer[] | `[]` |  | Bot ids the daemon starts on launch. |
 | `bots.kill_grace_seconds` | integer | `8` | CAT_RUNTIME_KILL_GRACE_SECONDS | Seconds between SIGTERM and SIGKILL when stopping a bot's processes. |
-| `bots.real_launch` | boolean | `false` |  | Allow launching real Steam and TF2. Off until the first supervised one-bot run (phase 4); dry-run launches are always allowed. |
-| `scheduler.start_delay_seconds` | integer | `30` | CAT_BOT_START_DELAY_SECONDS | Delay between bot starts in a start wave (used by the scheduler, phase 4). |
-| `scheduler.steam_boot_concurrency` | integer | `5` | CAT_STEAM_BOOT_CONCURRENCY | How many Steam clients may be booting at once (phase 4). |
-| `scheduler.steam_boot_delay_seconds` | integer | `3` | CAT_STEAM_BOOT_DELAY_SECONDS | Delay between Steam boots (phase 4). |
+| `bots.real_launch` | boolean | `false` |  | Allow launching real Steam and TF2. Off until the first supervised one-bot run (phase 7); dry-run launches are always allowed. |
+| `scheduler.start_delay_seconds` | integer | `30` | CAT_BOT_START_DELAY_SECONDS | Delay between bot starts in a start wave (used by the scheduler, phase 7). |
+| `scheduler.steam_boot_concurrency` | integer | `5` | CAT_STEAM_BOOT_CONCURRENCY | How many Steam clients may be booting at once (phase 7). |
+| `scheduler.steam_boot_delay_seconds` | integer | `3` | CAT_STEAM_BOOT_DELAY_SECONDS | Delay between Steam boots (phase 7). |
 | `restart.max_failures` | integer | `8` | CAT_AUTO_RESTART_MAX_FAILURES | Failures allowed inside restart.window_seconds before the bot is paused and needs a manual restart. |
 | `restart.window_seconds` | integer | `600` | CAT_AUTO_RESTART_WINDOW_SECONDS | Sliding window for restart.max_failures. |
 | `restart.stable_seconds` | integer | `60` | CAT_AUTO_RESTART_STABLE_SECONDS | A bot running this long has its failure count reset. |
@@ -42,8 +49,8 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `network.isolate` | boolean | `true` |  | Run each bot in its own network namespace catbotns<N> (veth 10.200.<N>.1/.2, NAT through network.uplink) via the root helper. The old panel always did this. |
 | `network.uplink` | string | derived | CATHOOK_NET_INTERFACE | Interface the bot namespaces are NATed out of, usually the VPN tunnel. Default: the interface of the default route, resolved by the root helper. |
 | `network.dns` | string[] | `["1.1.1.1","8.8.8.8"]` |  | firejail --dns servers for the Steam session. |
-| `network.require_vpn` | boolean | `true` | CAT_ALLOW_NO_VPN | Refuse to start bots when no VPN uplink is active (start preflight, phase 4). The old start had --nonordvpnrisk / CAT_ALLOW_NO_VPN=1 to skip it. |
-| `root_helper.path` | path | `"/usr/local/libexec/catpanel-root"` |  | Root-owned copy of helper/catpanel-root that the sudoers rule allows (installed by setup, phase 6). sudo never runs the repository copy: the daemon refuses a helper that is not root-owned or is writable by others. |
+| `network.require_vpn` | boolean | `true` | CAT_ALLOW_NO_VPN | Refuse to start bots when no VPN uplink is active (start preflight, phase 7). The old start had --nonordvpnrisk / CAT_ALLOW_NO_VPN=1 to skip it. |
+| `root_helper.path` | path | `"/usr/local/libexec/catpanel-root"` |  | Root-owned copy of helper/catpanel-root that the sudoers rule allows (installed by setup, phase 9). sudo never runs the repository copy: the daemon refuses a helper that is not root-owned or is writable by others. |
 | `root_helper.sudo` | string | `"sudo"` |  | sudo executable; the helper is called as sudo -n <path> <verb> <args>. |
 | `jail.firejail` | string | `"firejail"` |  | firejail executable. |
 | `jail.private_dev` | boolean | `false` | CAT_FIREJAIL_PRIVATE_DEV | Give the Steam session --private-dev instead of --read-write=/dev/shm. A private /dev hides the host /dev/shm, so the root helper verb ipc-inject then binds the host /dev/shm into the jail; without it the jail already shares the host /dev/shm and no root step is needed. |
@@ -52,9 +59,9 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `steam.shared_root` | path | `"/opt/catbot-shared-steam"` |  | Shared Steam install (bind-mounted by setup) that bot homes link or overlay. |
 | `steam.seed_mode` | links \| overlay | `"links"` | CAT_STEAM_OVERLAY | links: per-bot Steam dir of symlinks into steam.shared_root with private appcache/config/logs/package/userdata (what bot.js does today); overlay: overlayfs per bot through the root helper (bot.js has this code but never calls it). |
 | `steam.overlay_dir` | path | `"/opt/cathook/steam-overlays"` | CAT_STEAM_OVERLAY_DIR | upper/work/merged directories for seed_mode overlay. Baked into the root helper as well. |
-| `steam.steamapps_source` | path | derived | CAT_STEAMAPPS_PATH, CAT_STEAM_ROOT | Host steamapps to share as /opt/steamapps (setup, phase 6). Default: auto-detect under the user's Steam install. |
+| `steam.steamapps_source` | path | derived | CAT_STEAMAPPS_PATH, CAT_STEAM_ROOT | Host steamapps to share as /opt/steamapps (setup, phase 9). Default: auto-detect under the user's Steam install. |
 | `steam.vgui` | boolean | `true` | CAT_STEAM_VGUI | Pass -vgui to Steam (old VGUI client). |
-| `steam.vgui_target_version` | string | `"1689034492"` | CAT_STEAM_VGUI_TARGET_VERSION | Steam client build expected for -vgui; a different build is reported (phase 4). |
+| `steam.vgui_target_version` | string | `"1689034492"` | CAT_STEAM_VGUI_TARGET_VERSION | Steam client build expected for -vgui; a different build is reported (phase 7). |
 | `steam.window_options` | string | derived | CAT_STEAM_WINDOW_OPTIONS | Extra Steam arguments. Default: none when visible, otherwise the headless set (-noreactlogin -silent ... -single_core). |
 | `steam.headless_graphics` | boolean | `true` | CAT_STEAM_HEADLESS_GRAPHICS | Force Mesa llvmpipe and disable Steam Vulkan layers in the session jail. Ignored when display.visible. |
 | `steam.skip_dbus_run_session` | boolean | `true` | CAT_SKIP_DBUS_RUN_SESSION | Start Steam with a dead DBus address instead of dbus-run-session. |
@@ -69,11 +76,11 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `steam.webhelper.trim` | boolean | `true` | CAT_STM_WEBHELPER_TRIM | CAT_STM_WEBHELPER_TRIM for the session jail. |
 | `steam.webhelper.single` | boolean | `false` | CAT_STM_WEBHELPER_SINGLE | CAT_STM_WEBHELPER_SINGLE for the session jail. |
 | `steam.webhelper.nosandbox` | boolean | `true` | CAT_STM_WEBHELPER_NOSANDBOX | CAT_STM_WEBHELPER_NOSANDBOX for the session jail. |
-| `steam.webhelper.cleanup` | boolean | `false` | CAT_STEAMWEBHELPER_CLEANUP | Kill steamwebhelper once Steam is ready (phase 4). |
+| `steam.webhelper.cleanup` | boolean | `false` | CAT_STEAMWEBHELPER_CLEANUP | Kill steamwebhelper once Steam is ready (phase 7). |
 | `steam.webhelper.cleanup_seconds` | integer | `10` | CAT_STEAMWEBHELPER_CLEANUP_SECONDS | Delay before the webhelper cleanup. |
 | `steam.client_initialized_game_delay_seconds` | integer | `8` | CAT_STEAM_CLIENT_INITIALIZED_GAME_DELAY_SECONDS | Delay between Steam ready (logon OK and System startup time) and the TF2 launch. |
-| `steam.logged_in_game_delay_seconds` | integer | `10` | CAT_STEAM_LOGGED_IN_GAME_DELAY_SECONDS | Delay used when Steam is ready by logon state alone (phase 4). |
-| `steam.login_ui_timeout_seconds` | integer | `0` | CAT_STEAM_LOGIN_UI_TIMEOUT_SECONDS | Restart Steam if it sits at the login UI this long; 0 disables (phase 4). |
+| `steam.logged_in_game_delay_seconds` | integer | `10` | CAT_STEAM_LOGGED_IN_GAME_DELAY_SECONDS | Delay used when Steam is ready by logon state alone (phase 7). |
+| `steam.login_ui_timeout_seconds` | integer | `0` | CAT_STEAM_LOGIN_UI_TIMEOUT_SECONDS | Restart Steam if it sits at the login UI this long; 0 disables (phase 7). |
 | `steam.assume_ready_seconds` | integer | `0` | CAT_STEAM_READY_SECONDS | Treat Steam as ready after this long without a readiness marker; 0 disables. |
 | `steam.startup_hard_timeout_seconds` | integer | `900` | CAT_STEAM_STARTUP_HARD_TIMEOUT_SECONDS | Give up on a Steam start that has not become ready after this long. |
 | `game.tf2_path` | path | `"/opt/steamapps/common/Team Fortress 2"` | CAT_TF2_PATH | Shared TF2 install. |
@@ -85,8 +92,8 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `game.fps_max` | integer | `30` | CAT_GAME_FPS_MAX | TF2 +fps_max; 0 removes the cap. |
 | `game.low_priority` | boolean | `true` | CAT_GAME_LOW_PRIORITY | Pass -low to TF2. |
 | `game.sound` | boolean | `false` | CAT_GAME_SOUND | Leave TF2 sound on (drops -nosound in textmode). |
-| `game.core_dumps` | boolean | `false` | CAT_GAME_CORE_DUMPS | Run TF2 with ulimit -c unlimited (crash bundles keep the core, phase 5). |
-| `game.gdb_crash_reports` | boolean | `false` | CAT_GDB_CRASH_REPORTS | Attach gdb backtraces to crash reports (phase 5). |
+| `game.core_dumps` | boolean | `false` | CAT_GAME_CORE_DUMPS | Run TF2 with ulimit -c unlimited (crash bundles keep the core, phase 8). |
+| `game.gdb_crash_reports` | boolean | `false` | CAT_GDB_CRASH_REPORTS | Attach gdb backtraces to crash reports (phase 8). |
 | `game.port_base` | integer | `30000` | CAT_GAME_PORT_BASE | Port block of bot 0; bot N uses base + N*stride: -port, tv_port = +1, clientport +2 .. +stride-1. |
 | `game.port_stride` | integer | `10` | CAT_GAME_PORT_STRIDE | Ports per bot. |
 | `game.start_timeout_seconds` | integer | `20` | CAT_GAME_START_TIMEOUT_SECONDS | Seconds for the TF2 process to appear after launch. |
@@ -96,9 +103,9 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `game.library` | path | derived |  | cathook library staged as the TF2 preload. Default: first existing of <cathook_root>/bin/libcathooktextmode.so, libcathook-textmode.so (textmode) or libcathook.so. |
 | `ipc.segment` | path | `"/dev/shm/cathook_followbot_server"` |  | Shared-memory segment of catbot-ipc-server. A bot is not started while it is missing, as in bot.js. |
 | `ipc.timeout_seconds` | integer | `300` | CAT_IPC_TIMEOUT_SECONDS | Time for a launched TF2 to show up as an IPC peer before the bot is restarted. |
-| `ipc.stale_seconds` | integer | `45` | CAT_IPC_STALE_SECONDS | IPC heartbeat age that counts as stale (phase 4). |
-| `ipc.identity_timeout_seconds` | integer | `60` | CAT_IPC_IDENTITY_TIMEOUT_SECONDS | Restart when the IPC peer has no identity this long (phase 4). |
-| `ipc.missing_hard_limit_seconds` | integer | `180` | CAT_IPC_MISSING_HARD_LIMIT_SECONDS | Restart when the IPC peer is missing this long (phase 4). |
+| `ipc.stale_seconds` | integer | `45` | CAT_IPC_STALE_SECONDS | IPC heartbeat age that counts as stale (phase 5). |
+| `ipc.identity_timeout_seconds` | integer | `60` | CAT_IPC_IDENTITY_TIMEOUT_SECONDS | Restart when the IPC peer has no identity this long (phase 5). |
+| `ipc.missing_hard_limit_seconds` | integer | `180` | CAT_IPC_MISSING_HARD_LIMIT_SECONDS | Restart when the IPC peer is missing this long (phase 5). |
 | `log.debug` | boolean | `false` | CAT_DEBUG_INJECTION | Write debug records (launch details, preload paths) to the structured logs. |
 | `log.max_bytes` | integer | `10485760` |  | Size at which a log file is rotated to <name>.1. |
 | `log.keep` | integer | `5` |  | Rotated generations kept per log file. |

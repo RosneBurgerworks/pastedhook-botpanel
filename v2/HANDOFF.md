@@ -1,8 +1,43 @@
-# botpanel v2 — handoff after phases 1–3 (2026-12-23)
+# botpanel v2 — handoff after phases 1–4 (2026-12-24)
 
-Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
+Phases 1–4 of `DESIGN.md` are built in `v2/` and pass their checks. On 2026-12-24 the scope grew (the user: "i mean ui too and auth and rework ipc-server"): v2 also replaces `auth.js`, the browserify UI and `catbot-ipc-server-main`. `DESIGN.md` has the new sections 4.6–4.8, 7, and phases 4 (auth), 5 (IPC server) and 6 (web UI); the former phases 4–6 are now 7–9. Nothing outside `v2/` was changed (`start` still carries only the user's own uncommitted edit). The running panel, Steam, the bots and their Xvfb displays were not touched; the root helper was never run as root and `sudo` was never called. Tests use made-up accounts only.
 
-## What is built
+## Phase 4: authentication (2026-12-24)
+
+| file | what it does |
+|---|---|
+| `lib/auth.js` | scrypt password records (N=2^15, r=8, p=1, 16-byte salt, timing-safe compare); the auth file (0600, refused when group or others can write it, atomic writes, a generation counter that ends sessions); server-side sessions (256-bit id, only SHA-256 digests on disk, idle and absolute expiry, at most 200, oldest dropped); CSRF token derived from the session id; login limiter per address and in total over a sliding minute; cookie helpers; Host allow list and same-origin check. |
+| `lib/web.js` | The daemon's router: security headers on every response, Host check (421), bearer or cookie identity, same Origin plus `X-CSRF-Token` on every cookie-authenticated or anonymous POST, JSON bodies only (415, 413, 400), built-in `POST /api/login`, `POST /api/logout`, `GET /api/session`. At most 4 password checks run at once. |
+| `lib/daemon.js` | The phase 3 routes, now declared for `lib/web.js`. No GET changes state. |
+| `bin/catpanel` | `auth set-password` (prompt without echo, twice, or `--stdin`), `auth status [--json]`, `auth logout-all`. |
+| config | `web.auth_file`, `web.sessions_file`, `web.session_idle_minutes`, `web.session_max_hours`, `web.allowed_hosts`, `web.secure_cookies`, `web.login_attempts_per_minute`; 103 keys in all. |
+
+Tested with `node --test v2/test` → tests 106 / pass 106 / fail 0, about 19.5 s:
+- `auth.test.js` (8): hashing and verification (wrong password, tampered record, bad parameters, default cost), password rules, auth file mode and generation, sessions (idle and absolute expiry, generation, reload from disk, digests only, limit), a group-writable sessions file is ignored, the limiter, cookie attributes and parsing, Host and Origin checks.
+- `web.test.js` (7), against a dry-mode daemon with raw `node:http` requests:
+  - login and the cookie attributes;
+  - a state change is refused without the CSRF token, with a wrong one, without Origin and with a foreign Origin, and accepted with the same Origin or Referer; GET on a POST route is 405; logout ends the session;
+  - the bearer needs no CSRF; a wrong bearer is refused even next to a valid cookie; `?key=` and `x-api-key` are not accepted;
+  - Host allow list: a foreign Host gets 421, `web.allowed_hosts` adds names, a wrong port is refused, and node:http itself answers 400 to a request without Host;
+  - 429 with `Retry-After` after the limit, even for the right password;
+  - sessions survive a daemon restart and end on `logout-all` or a password change;
+  - no password set gives 503 with the hint; bad bodies give 415, 400, 413, 405;
+  - after a failed login, a login and a logout, no file under the state dir holds the password, the cookie, the CSRF token or the bearer token, while the log has the `login` and `login failed` records.
+- `cli.test.js` (+1): `auth set-password --stdin` writes only the hash, mode 0600; a short password changes nothing; `status --json`; `logout-all` bumps the generation; without a TTY and without `--stdin` it exits 2.
+
+Differences from the old `auth.js`, all deliberate:
+1. No LAN or loopback bypass. The old panel logged in every 127.0.0.1, ::1, 10/8, 172.16/12 and 192.168/16 client without a password.
+2. The password is never stored or shown in plain text. The old one was random per start (or `CAT_WEB_PASSWORD`) and written to `run/cat-webpanel-password`.
+3. No API key in URLs (`?key=`) and no `x-api-key`; the CLI sends its token as a bearer header.
+4. Sessions persist across restarts (digests only) and expire (12 h idle, 7 days absolute). The old in-memory sessions were lost on restart and never expired while the panel ran.
+5. CSRF and DNS rebinding are blocked: SameSite=Strict, same Origin, the CSRF header, the Host allow list. The old GET routes that changed state are gone.
+6. Rate limit: 10 failures per address per minute as before, plus 30 in total, and a blocked client costs no scrypt run.
+
+Not done in phase 4: the login page (phase 6); TLS (use an SSH tunnel, or `web.secure_cookies` behind an HTTPS proxy); the limiter lives in memory and starts empty after a restart; one operator password, no per-user accounts.
+
+## Phases 1–3 (2026-12-23)
+
+### What is built
 
 | file | what it does |
 |---|---|
@@ -12,7 +47,7 @@ Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing ou
 | `config.example.json` | Every key at its default, except `web.port` 7656 so it can run beside the old panel on 7655. |
 | `lib/log.js` | JSON-lines logs per bot (`<logs>/<bot>.log`) and for the daemon, secret-looking keys redacted, size rotation; raw Steam/TF2 output appended to `<bot>.steam.log` / `<bot>.game.log` with a marker per spawn. |
 | `lib/accounts.js` | `login:password` reader; the password lives in a WeakMap, not in `JSON.stringify` or `util.inspect` output. |
-| `lib/daemon.js`, `lib/system.js` | `node:http` daemon on `127.0.0.1`; `/api/health` open, `/api/state`, `/api/list`, `POST /api/bot/:bot/restart`, `POST /api/bot/:bot/terminate`, `POST /api/shutdown` need the bearer token in `<runtime>/api.token` (0600). Pid file, `daemon.json`. |
+| `lib/daemon.js`, `lib/system.js` | `node:http` daemon on `127.0.0.1`; `/api/health` open, `/api/state`, `/api/list`, `POST /api/bot/:bot/restart`, `POST /api/bot/:bot/terminate`, `POST /api/shutdown` need the bearer token in `<runtime>/api.token` (0600) or, since phase 4, a browser session. Pid file, `daemon.json`. |
 | `lib/jail.js` | Pure builders: firejail Steam session argv, Steam `--reset` argv, `firejail --join` game argv. Credentials go in the spawn environment; `assertNoSecretInArgv` refuses to spawn an argv that contains the password. |
 | `lib/steam.js` | Steam arguments, preload list, `bot.js` readiness/fatal patterns as data (`System startup time:`, logon OK, E5, E43, runtime errors, X client cap), a progress tracker that reports `steam_ready` once both markers were seen. |
 | `lib/game.js` | TF2 launch line, environment, ports, perf options, cathook library choice, preload staging (`.gl??????` in the bot home, old copies swept). |
@@ -25,7 +60,7 @@ Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing ou
 | `lib/dryrun.js`, `test/fake/{steam,tf_linux64,firejail,Xvfb}` | Dry run against fakes. The fake firejail runs the exact argv v2 builds (applies `--env=`, simulates `--private-tmp` in its own dir, renames `LD_PRELOAD` for `--join` so nothing is preloaded); fake Steam prints the `bot.js` log lines and never the password; fake TF2 reports its environment; fake Xvfb creates socket and lock in a private dir. |
 | `tools/derive-legacy-fixtures.js` | Derives `test/fixtures/legacy-launch.json` from `bot.js`: extracts the constant block and the template literals as text, evaluates them in a `vm` context with stubbed `process.env`/`fs` (no `require`, nothing run for real), applies the `spawnSteam`/`spawnGame` replace chains. Tests only read the JSON. |
 
-## How it was tested (exact commands, results on this machine, Node v26.15.0)
+### How it was tested (exact commands, results on this machine, Node v26.15.0)
 
 1. `node --test v2/test` (from the repository root) → `tests 90 / pass 90 / fail 0 / skipped 0`, about 19.5 s; run repeatedly with the same result, no processes or temp dirs left behind afterwards (`pgrep -af 'v2/test/fake|Xvfb :59|catpanel'` empty).
    - `golden.test.js` (22): for three scenarios (start defaults; most knobs flipped incl. a password with a space, `'` and `"`; visible + graphical TF2) the Steam session argv equals the `bot.js` argv split by a shell-word parser, element by element, minus exactly the intended differences; the Steam reset argv is identical; the `firejail --join` argv is identical and its script equal after collapsing runs of spaces; the TF2 launch line equals the words after `./tf_linux64`.
@@ -53,7 +88,7 @@ Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing ou
 5. `v2/helper/catpanel-root --dry-run netns-up 3 lo` → prints the 13 commands of `bot.js` `ensure_bot_netns`; `0`, `201`, `1;id`, `eth0;id`, `b1/../x`, `../etc`, unknown verbs and extra arguments exit 2 without output; `v2/helper/catpanel-root netns-up 1 lo` as the normal user → `must run as root`, exit 2. (This found and fixed a bug: `die` inside `$(…)` only left the subshell, so `b0` carried on as `b`.)
 6. `node v2/tools/derive-legacy-fixtures.js` → `wrote 3 scenarios`.
 
-## Measured differences from the old panel
+### Measured differences from the old panel
 
 1. **No password or login in any argv v2 builds** (Steam session, reset, game join), measured by the golden tests and by the fake firejail's recorded argv in the dry run. They travel as `CATPANEL_STEAM_LOGIN`/`CATPANEL_STEAM_PASSWORD` in the spawn environment (`/proc/<pid>/environ` is readable only by the owner); the jailed shell unsets them and appends `-login <user> <password>` before it execs Steam. So the jailed Steam process itself still has the password in its argv (DESIGN 4.3 fallback); the dry run shows fake Steam received it and saw the variables cleared. `bot.js` put it on the outer command line (asserted against the fixtures).
 2. **`CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE` and `CAT_STEAM_TXTMODE_HARDWARE_SEED` are never set**, neither as `--env=` in the jail nor in the TF2 environment (`bot.js` set `…SYNTHETIC_HARDWARE=0` and `…HARDWARE_SEED=b<N>` in the jail, `…=0` and `…=""` for TF2). Tested in argv, env and script, and seen by the fakes.
@@ -75,17 +110,17 @@ Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing ou
 
 - `ensure_host_ipc_export` runs as root `chmod 0666 /dev/shm/cathook_followbot_server` (chmod follows symlinks, and `/dev/shm` is world-writable, so any local process can point that name at a file of its choice before the IPC server creates it) and `mount --bind` onto `/opt/cathook/ipc/cathook_followbot_server`, a path inside `/opt/cathook`, which is owned by the panel user and writable from inside every bot jail (`--read-write=/opt/cathook`). A process running as that user, including a compromised TF2 in a jail, could swap that path for a symlink to a root-owned file and have root mount the user-writable segment over it. v2's `ipc-inject` avoids both. Worth hardening in the old panel while it still runs as root.
 
-## Not done, and what phase 4 must settle
+## Not done from phases 1–3, and what the first real run (phase 7) must settle
 
-- `ipc-inject` (only with `jail.private_dev`) is tested without root: the helper's dry-run output and the in-jail script's logic under fake commands. The real `firejail --join-filesystem` as root has not run; verify it in phase 4 if `private_dev` is wanted.
-- No IPC client yet: `running` comes from the alive probe (item 13). The old `/dev/dri` export (`ensure_host_dri_export`, errors ignored, unused by textmode's llvmpipe) is not ported.
-- Shared mounts `/opt/catbot-shared-steam` and `/opt/steamapps` are assumed to exist (the old panel creates them as root on start; `catpanel setup` is phase 6). Check with `mountpoint` before the first run.
+- `ipc-inject` (only with `jail.private_dev`) is tested without root: the helper's dry-run output and the in-jail script's logic under fake commands. The real `firejail --join-filesystem` as root has not run; verify it in phase 7 if `private_dev` is wanted.
+- No IPC client yet (phase 5): `running` comes from the alive probe (item 13). The old `/dev/dri` export (`ensure_host_dri_export`, errors ignored, unused by textmode's llvmpipe) is not ported.
+- Shared mounts `/opt/catbot-shared-steam` and `/opt/steamapps` are assumed to exist (the old panel creates them as root on start; `catpanel setup` is phase 9). Check with `mountpoint` before the first run.
 - Not verified on real firejail: that it passes the caller's environment (`CATPANEL_STEAM_*`) into the sandbox, and that SIGTERM to the firejail process group stops the sandboxed Steam and TF2 (otherwise use `firejail --shutdown=b<N>`).
 - To verify on the real Steam client: whether `-login <user>` with cached credentials works after the first login, so the password can be left out of the jailed argv too; setup should recommend `hidepid` on `/proc`.
 - Not ported yet: TF2 `launch_mode` `steam`, navmesh sync, steamwebhelper cleanup, login-UI timeout, VGUI version warning, SDK64 repair, `ldd` dependency check, the Steam `--reset` path (builder and golden test exist, not wired), clearing old Steam logs before start, adopting Steam/TF2 after a daemon restart (only Xvfb is adopted), the scheduler (lanes, boot concurrency, waves).
 - Config keys defined for later phases and not read by phases 1–3 code: `scheduler.start_delay_seconds`, `scheduler.steam_boot_concurrency`, `scheduler.steam_boot_delay_seconds`, `network.require_vpn`, `steam.steamapps_source`, `steam.vgui_target_version`, `steam.webhelper.cleanup`, `steam.webhelper.cleanup_seconds`, `steam.logged_in_game_delay_seconds`, `steam.login_ui_timeout_seconds`, `game.gdb_crash_reports`, `ipc.stale_seconds`, `ipc.identity_timeout_seconds`, `ipc.missing_hard_limit_seconds`; `steam.overlay_dir` is only used for the link (the helper has the path built in); `game.launch_mode` only allows `direct`.
 - The bot id fixes the account line, jail name, netns `catbotns<N>`, veth subnet and ports, exactly as in the old panel, so v2 must not run a bot id the old panel is running.
-- Real launches are off until phase 4: `bots.real_launch` is false, and the daemon answers 409 to a real `restart`.
+- Real launches are off until phase 7: `bots.real_launch` is false, and the daemon answers 409 to a real `restart`.
 
 ## Deferred features (nothing stubbed)
 
@@ -94,9 +129,9 @@ Phases 1–3 of `DESIGN.md` are built in `v2/` and pass their checks. Nothing ou
 - Account generations (`accounts<N>.txt`).
 - Bot quota fill (`max_concurrent_bots`, `/api/quota`, `/api/concurrent`).
 
-## Next verifiable step: phase 4, first real one-bot run (user present)
+## Next: phase 5 (IPC server), then the first real one-bot run (phase 7, user present)
 
-Code first: the IPC peer probe replacing the alive probe, and the Steam log watcher checked against real Steam output. Then, with the user:
+Phase 5 builds `catpanel-ipcd` and the IPC peer probe that replaces the alive probe (DESIGN 4.7); phase 6 the UI. For phase 7, the Steam log watcher must be checked against real Steam output. Then, with the user:
 
 1. The user installs the helper and its sudoers rule (v2 never runs sudo itself):
    `sudo install -o root -g root -m 0755 v2/helper/catpanel-root /usr/local/libexec/catpanel-root`, and with `sudo visudo -f /etc/sudoers.d/catpanel` the line `sunny ALL=(root) NOPASSWD: /usr/local/libexec/catpanel-root`.

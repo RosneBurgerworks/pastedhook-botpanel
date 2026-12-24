@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { createBotSystem } from './system.js';
 import { pidAlive } from './display.js';
 import { botIdFromName } from './paths.js';
 import { VERSION } from './version.js';
+import { createWeb } from './web.js';
 
 export function runtimeFiles(config) {
     const dir = config.paths.runtime_dir;
@@ -19,19 +19,6 @@ export function readPidFile(file) {
     } catch {
         return null;
     }
-}
-
-function send(res, status, body) {
-    const text = JSON.stringify(body, null, 2) + '\n';
-    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(text) });
-    res.end(text);
-}
-
-function authorized(req, token) {
-    const header = String(req.headers.authorization || '');
-    const given = Buffer.from(header.startsWith('Bearer ') ? header.slice(7) : '');
-    const expected = Buffer.from(token);
-    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
 function listen(server, port, host) {
@@ -59,54 +46,38 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     const started = Date.now();
     let shuttingDown = null;
 
+    const health = () => ({ ok: !shuttingDown, service: 'catpanel', version: VERSION, pid: process.pid, mode, uptime_seconds: Math.round((Date.now() - started) / 1000), bots: system.summary() });
+    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bots: [...system.runners.values()].map((bot) => bot.status()), displays: system.displays.status() });
     const routes = [
-        ['GET', /^\/api\/health$/, false, () => [200, { ok: !shuttingDown, service: 'catpanel', version: VERSION, pid: process.pid, mode, uptime_seconds: Math.round((Date.now() - started) / 1000), bots: system.summary() }]],
-        ['GET', /^\/api\/state$/, true, () => [200, { daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bots: [...system.runners.values()].map((bot) => bot.status()), displays: system.displays.status() }]],
-        ['GET', /^\/api\/list$/, true, () => [200, [...system.runners.values()].map((bot) => bot.status())]],
-        ['POST', /^\/api\/bot\/([^/]+)\/restart$/, true, (match) => botAction(match[1], 'restart')],
-        ['POST', /^\/api\/bot\/([^/]+)\/terminate$/, true, (match) => botAction(match[1], 'terminate')],
-        ['POST', /^\/api\/shutdown$/, true, () => {
+        { method: 'GET', path: /^\/api\/health$/, access: 'public', handler: () => ({ body: health() }) },
+        { method: 'GET', path: /^\/api\/state$/, access: 'user', handler: () => ({ body: state() }) },
+        { method: 'GET', path: /^\/api\/list$/, access: 'user', handler: () => ({ body: state().bots }) },
+        { method: 'POST', path: /^\/api\/bot\/([^/]+)\/restart$/, access: 'user', handler: (ctx) => botAction(ctx.match[1], 'restart') },
+        { method: 'POST', path: /^\/api\/bot\/([^/]+)\/terminate$/, access: 'user', handler: (ctx) => botAction(ctx.match[1], 'terminate') },
+        { method: 'POST', path: /^\/api\/shutdown$/, access: 'user', handler: () => {
             setImmediate(() => shutdown('shutdown requested over the API'));
-            return [202, { ok: true, stopping: system.runners.size }];
-        }]
+            return { status: 202, body: { ok: true, stopping: system.runners.size } };
+        } }
     ];
 
     function botAction(name, action) {
         const botId = botIdFromName(name) ?? (/^[0-9]{1,3}$/.test(name) ? Number.parseInt(name, 10) : null);
         if (!botId || botId < 1 || botId > 200)
-            return [400, { error: `invalid bot ${name}` }];
+            return { status: 400, body: { error: `invalid bot ${name}` } };
         if (shuttingDown)
-            return [409, { error: 'daemon is shutting down' }];
+            return { status: 409, body: { error: 'daemon is shutting down' } };
         if (action === 'restart' && mode !== 'dry' && !config.bots.real_launch)
-            return [409, { error: 'real launches are disabled until the supervised phase 4 run (bots.real_launch is false); use catpanel start --dry-run for fake bots' }];
+            return { status: 409, body: { error: 'real launches are disabled until the supervised first real run (bots.real_launch is false); use catpanel start --dry-run for fake bots' } };
         const bot = system.runner(botId);
         if (action === 'restart')
             bot.restart('restart requested over the API');
         else
             bot.stop('terminate requested over the API');
-        return [202, bot.status()];
+        return { status: 202, body: bot.status() };
     }
 
-    const server = http.createServer((req, res) => {
-        const url = new URL(req.url, 'http://localhost');
-        for (const [method, pattern, needsAuth, handler] of routes) {
-            const match = pattern.exec(url.pathname);
-            if (!match)
-                continue;
-            if (req.method !== method)
-                return send(res, 405, { error: `${req.method} not allowed` });
-            if (needsAuth && !authorized(req, token))
-                return send(res, 401, { error: `missing or wrong bearer token (see ${files.token})` });
-            try {
-                const [status, body] = handler(match);
-                return send(res, status, body);
-            } catch (error) {
-                system.log.error(`request ${req.method} ${url.pathname} failed: ${error.message}`);
-                return send(res, 500, { error: error.message });
-            }
-        }
-        send(res, 404, { error: 'not found' });
-    });
+    const web = createWeb({ config, log: system.log, token, routes });
+    const server = web.server;
 
     let address;
     try {
@@ -118,11 +89,12 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             throw new Error(`${config.web.bind}:${config.web.port} is in use (the old panel listens on 7655); set web.port in the config`);
         throw error;
     }
+    web.setPort(address.port);
     const host = address.family === 'IPv6' ? `[${address.address}]` : address.address;
     const info = { pid: process.pid, url: `http://${host}:${address.port}`, bind: config.web.bind, port: address.port, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString(), logs_dir: config.paths.logs_dir };
     fs.writeFileSync(files.info, JSON.stringify(info, null, 2) + '\n', { mode: 0o600 });
     if (!['127.0.0.1', '::1', 'localhost'].includes(config.web.bind))
-        system.log.warn(`web.bind is ${config.web.bind}: the API is reachable beyond this host and only protected by the bearer token`);
+        system.log.warn(`web.bind is ${config.web.bind}: the panel is reachable beyond this host; clients must use a name in web.allowed_hosts and log in`);
     system.log.info('daemon started', info);
 
     let resolveDone;
@@ -156,5 +128,5 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         }
         system.runner(botId).start('autostart');
     }
-    return { info, system, shutdown, done, server };
+    return { info, system, shutdown, done, server, web };
 }
