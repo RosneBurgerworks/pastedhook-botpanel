@@ -31,10 +31,13 @@ Bot lifecycle today (`bot.js`):
 4. Steam passwords are visible to every local user in `ps` (`-login <user> <password>`).
 5. One 5,300-line class mixes filesystem setup, process control, log parsing, IPC and policy; most functions read globals, so nothing is testable without a full run.
 6. Install, repair and runtime are interleaved in `start` (installing packages on every start).
+7. Web auth trusts the network (`auth.js`): every loopback, 10/8, 172.16/12 and 192.168/16 client is logged in without a password, the API key travels in `?key=` URLs, `/api/quota/:quota`, `/api/concurrent/:value` and `/api/bot/:bot/autorestart` change state on GET, and sessions live in memory. Any LAN host can drive the fleet, and so can any web page the operator opens (CSRF).
+8. The IPC protocol has latent bugs on both sides (4.7, measured 2026-12-24): the shared mutex is never initialized as process-shared; a command of 63 characters or more kills the sender inside SimpleIPC's pool allocator while it holds the mutex, which stays locked, so every later `cat_ipc_connect` hangs; and clients scan the command ring in slot order, which drops commands when the ring wraps.
+9. The UI is a browserify bundle with jQuery: changing it needs a node_modules build.
 
 ## 3. What stays
 
-- `catbot-ipc-server-main` binaries and protocol (cathook `src/ipc.cpp` depends on it). v2 talks to it through the existing `console` tool, so no IPC code is rewritten.
+- The IPC wire format: segment layout, command types and `server_data_s`/`user_data_s` (cathook `src/ipc.cpp` depends on it). The `catbot-ipc-server-main` binaries are replaced (4.7); the protocol is not.
 - `cat-steamtxtmode` shim for headless Steam. v2 does not enable its synthetic or randomized hardware identity (`CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE`, `CAT_STEAM_TXTMODE_HARDWARE_SEED`); hardware-fingerprint spoofing is out of scope.
 - `/opt/cathook` layout (`bin/`, `data/`, `configs/`, `navmeshes/`, `run/`), account file format (`login:password` per line, `#` comments), bot naming `b<N>`, per-bot TF2 overlay idea.
 
@@ -42,7 +45,7 @@ Bot lifecycle today (`bot.js`):
 
 ```
 v2/
-  bin/catpanel            CLI: setup | start | stop | status | restart <bot> | logs <bot> | exec <bot> <cmd> | crash <bot>
+  bin/catpanel            CLI: setup | start | stop | status | restart <bot> | logs <bot> | auth | ipc | crash <bot>
   lib/config.js           one schema with defaults, validation, documentation for every option
   lib/accounts.js         account file reader; secrets never logged or put in argv
   lib/supervisor.js       bot state machine and restart policy (pure, event driven, unit tested)
@@ -51,13 +54,15 @@ v2/
   lib/jail.js             firejail command builders (session jail, game join)
   lib/steam.js            Steam launch and log watcher (ready / fatal patterns as data)
   lib/game.js             TF2 command line builder, cathook preload staging
-  lib/ipc.js              IPC server client via the `console` tool (JSON), peer matching, heartbeats
+  lib/ipc.js              supervises catpanel-ipcd, send queue, snapshots, peer-to-bot matching (4.7)
+  lib/auth.js             password hash, sessions, CSRF, login rate limit (4.6)
   lib/crash.js            crash bundles, retention
   lib/metrics.js          per-bot RSS, threads, CPU from /proc
-  lib/web.js              REST API (same routes as today) + static UI
+  lib/web.js              router, REST API, auth checks, security headers, static UI
   lib/rootctl.js          client for the privileged helper
   helper/catpanel-root    the only code that runs as root (see 4.2)
-  web/                    UI (plain ES modules, no bundler)
+  ipc/                    catpanel-ipcd, the IPC manager (C++20, libc only) and its layout header
+  web/                    UI (plain ES modules, no bundler) (4.8)
   test/                   unit and golden tests, fake steam/game executables
   config.example.json
 ```
@@ -83,19 +88,91 @@ Passwords are read from the account file at launch and passed to Steam through t
 On every abnormal game or Steam exit, `crash.js` writes `crashes/<bot>/<timestamp>/` with: exit code and signal, the full TF2 command line (password redacted), the last 400 lines of the game and Steam logs, the jail's cathook log copied before the jail is torn down (the cathook crash handler writes its stack trace there), and a core file when `game.core_dumps` is on. The last 20 bundles per bot are kept. Nothing is overwritten by a restart.
 
 ### 4.5 Web panel
-Same REST routes as today (`/api/list`, `/api/state`, `/api/bot/:bot/restart`, `/api/bot/:bot/terminate`, `/api/quota`, `/api/concurrent`, `/api/config/:option`, `/api/health`) so the current UI keeps working; a new plain-JS UI adds per-bot memory/CPU, crash bundles and live log tails. Session auth as today (`auth.js` behavior), bound to localhost by default.
+A REST API under `/api/` for the CLI and the new UI (4.8), bound to 127.0.0.1 by default. The old routes are not kept: the old UI is replaced, and three of its routes change state on GET. Auth is in 4.6. Later phases add per-bot memory/CPU and crash bundles.
+
+### 4.6 Authentication (phase 4; replaces `auth.js` and express-session)
+- One operator password, stored only as an scrypt hash (N=2^15, r=8, p=1, 16-byte salt) in `web.auth_file` (default `~/.config/catpanel/auth.json`, mode 0600). It is set with `catpanel auth set-password`, which reads a prompt without echo or `--stdin`, never argv or the environment. With no password set, browser login is refused and the CLI still works.
+- No network bypass: no address is logged in automatically. Remote use goes through an SSH tunnel; binding beyond loopback logs a warning.
+- Two credentials:
+  - CLI: the bearer token in `<runtime_dir>/api.token` (0600, new on every daemon start), only in the `Authorization` header. No `?key=` URLs.
+  - Browser: `POST /api/login` with the password creates a server-side session. The cookie holds a random 256-bit id (`HttpOnly; SameSite=Strict; Path=/`, plus `Secure` with `web.secure_cookies`). The daemon stores only the SHA-256 of the id, in `<state_dir>/sessions.json` (0600), so a restart does not log anyone out. Idle timeout `web.session_idle_minutes` (720), absolute lifetime `web.session_max_hours` (168). Logout deletes the session; a password change deletes all of them.
+- CSRF: nothing changes state on GET. A cookie-authenticated POST needs a same-origin `Origin` (or `Referer`) and the session's token in `X-CSRF-Token`. Bearer requests need neither.
+- DNS rebinding: a request whose `Host` is not the bind address, `localhost`, `127.0.0.1`, `[::1]` or a name in `web.allowed_hosts` (with the daemon's port) gets 421.
+- Brute force: `web.login_attempts_per_minute` (10) failed logins per client address and three times that in total give 429 with `Retry-After`. The password check is scrypt plus a timing-safe compare.
+- Headers on every response: `Content-Security-Policy` (`default-src 'self'`, no inline script, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`; `Cache-Control: no-store` on the API.
+- Logs record logins, failures and logouts with the client address, never the password, cookie or token.
+
+### 4.7 IPC server (phase 5; replaces `catbot-ipc-server-main`)
+**Wire format, unchanged, so existing cathook builds keep working.** Measured 2026-12-24 with a probe compiled against cathook's own `external/simple-ipc` header (x86-64). The segment is `/dev/shm/<name>`, 2,203,264 bytes:
+
+| Offset | Field |
+|---|---|
+| 0 | glibc `pthread_mutex_t` (40 bytes) |
+| 40 | `peer_count` |
+| 48 | `command_count` |
+| 56 | `peer_data[255]`, 32 bytes each: `free`, `heartbeat`, `pid`, `starttime` |
+| 8,216 | `commands[510]`, 96 bytes each: number, target, sender, payload offset and size, type, 64 bytes of data |
+| 57,176 | payload pool, 510 × 4096 bytes |
+| 2,146,136 | `server_data_s` (magic `0x0DEADCA7`) |
+| 2,146,144 | `user_data_s[255]`, 224 bytes each |
+
+`v2/ipc/layout.hpp` restates this without boost and `static_assert`s every offset. A test compiles the same probe against cathook's header, when it is present, and compares.
+
+**Parts**
+- `v2/ipc/catpanel-ipcd` (C++20, libc only, `make -C v2/ipc`) is the manager:
+  - `serve <name>` creates the segment (0600, owned by the panel user; no root, no chmod) and initializes it as SimpleIPC's `InitManager` does. It takes peer slot 0 like the old server, so bots keep ids 1..N and `cat_autoexec_ipc_<id % chunks>` keeps its meaning. It heartbeats that slot and frees peers whose heartbeat is 10 s old, every 2 s.
+  - It talks to the daemon over stdin/stdout with a line protocol: `query`, `status`, `send <target> <hex>`, `unlock`, `exit [unlink]`. Strings travel hex-encoded, so the C++ side parses no JSON and handles no UTF-8.
+  - One-shot modes `query <name>` and `send <name> <target> <hex>` attach as a ghost peer, as the old `console` and `exec` did.
+- `lib/ipc.js` runs `serve` as a daemon child, restarts it, queues sends, decodes snapshots, matches peers to bots and feeds supervisor events.
+- CLI: `catpanel ipc status | query [--json] | exec <bot|id> <cmd> | exec-all <cmd> | console`, through the daemon API. `console` speaks the old `console` JSON lines (`{"command":"query","cmdid":"1"}` → `{"status":"success","cmdid":"1","result":...}`), so scripts written for it keep working. The query result keeps the old field names.
+
+**Compatible fixes (no cathook change needed)**
+1. *Process-shared mutex.* SimpleIPC never constructs the mutex (`InitManager` memsets the segment), so today it is a private glibc mutex (measured: `__kind` is 0). A waiter in one process is never woken by an unlock in another, and a single-threaded process locks and unlocks it with plain stores (glibc ≥ 2.34). v2 initializes it with `PTHREAD_PROCESS_SHARED`. glibc reads the kind from the shared memory, so every existing client takes the cross-process path.
+2. *Long commands without the pool allocator.* SimpleIPC's `CatMemoryPool` keeps `std::shared_ptr` links inside shared memory. Measured: a 70-character send through it dies with SIGSEGV inside `SendMessage` while holding the mutex, and the mutex stays locked. v2 gives command slot k the pool region k × 4096 and writes a block header there with null links, so a client that later reuses the slot (`SendMessage` frees the old payload) touches only that header. Longest command: 4,047 bytes; " && " becomes " ; " as in the old console.
+3. *Send pacing.* Clients scan the ring in slot order and skip any command numbered lower than one already seen in the same scan, which is always true at the wrap. v2 spaces sends by `ipc.send_spacing_ms` (5) and waits `ipc.wrap_guard_ms` (1000) before a send that lands in slot 0. The command number is written last, after a release fence.
+4. *No hang on a stuck lock.* The daemon side locks with `trylock` and polling, never by sleeping on the futex. A lock held `ipc.stuck_lock_seconds` (30) is reported; with `ipc.break_stuck_lock` (true) it is released, as cathook's `ipc_fix_deadlock` does by hand. Critical sections last microseconds, so 30 s means the holder is dead or stopped.
+5. *Adoption.* An existing segment owned by the panel user, a regular file of the exact size, is adopted instead of recreated, so peers stay connected across a daemon restart. Anything else (other owner, size, a symlink) is refused. A segment a cathook client created as fallback manager (magic 0, private mutex) is adopted with a warning.
+
+**Segment name.** v2 uses its own segment, `ipc.name` (default `catpanel_ipc`), and the bot autoexec gets `cat set settings.autosave false` and `cat set ipc.server catpanel_ipc` before `cat_ipc_connect`. Without the first line, every `cat set` writes a full settings dump to cathook's `configs/autosaves/`. The old server keeps `cathook_followbot_server`, so both fleets run side by side without touching each other's segment.
+
+**Peer matching.** A peer's `pid` is its pid inside the bot's PID namespace (firejail), and `starttime` is in boot-relative clock ticks. A peer belongs to the bot whose game process tree holds a process with the same start time whose last `NSpid` entry is the peer pid; `bot.js` scores the same two facts. `ipc.timeout_seconds`, `ipc.identity_timeout_seconds` (no friend id yet), `ipc.stale_seconds` and `ipc.missing_hard_limit_seconds` then drive restarts as in `bot.js`.
+
+### 4.8 Web UI (phase 6; replaces `script.js`, `bundle.js` and `public/`)
+- `v2/web/`: `index.html`, ES modules and `style.css`. No bundler, no npm packages, no CDN. The daemon serves a fixed file list under the CSP above.
+- Login page, then the fleet view:
+  - a summary: mode, bots per state, displays, IPC server;
+  - the bot table: state and reason, time in state, restarts and failures, display, Steam and game pids, IPC id, persona, friend id, server, map, team, class, health, score, heartbeat age;
+  - per-bot start, stop, restart, exec and log tail; fleet start, stop and exec-all. Fleet stop and exec-all need a typed confirmation.
+- Live updates over Server-Sent Events (`GET /api/events`: transitions and IPC snapshots), with polling as a fallback.
+- Data is rendered with `textContent` only. The view logic (row models, formatting, which actions a state allows) is plain functions tested under node:test; the DOM layer only binds them.
+- Not carried over: quota and concurrency editors (scheduler keys are config), the ban tracker (deferred), the per-bot autorestart toggle (stop does that), the Steam login timeout editor (config).
 
 ## 5. Phased plan (each phase ends with a check on one bot)
 
-1. Skeleton: config schema, CLI, daemon, logging, `status`, web `/api/health`. Unit tests for config.
-2. Command builders as pure functions (firejail session, game join, TF2 launch line) with golden tests that compare against what `bot.js` generates today for the same settings.
-3. Display pool, privileged helper, bot home preparation; dry-run with fake `steam` and `tf_linux64` executables under `test/fake/`.
-4. Steam start and log watcher, game start, preload staging, IPC peer matching, restart policy. First real run: one bot, user present.
-5. Crash bundles, metrics, UI.
-6. `catpanel setup` (one-time, replaces the install half of `start`), `catpanel update`; cut-over notes; old scripts stay until the user removes them.
+Phases 4–6 were added on 2026-12-24, when the scope grew to replace the UI, auth and the IPC server. The former phases 4–6 are now 7–9.
+
+1. Skeleton: config schema, CLI, daemon, logging, `status`, web `/api/health`. Unit tests for config. *(done)*
+2. Command builders as pure functions (firejail session, game join, TF2 launch line) with golden tests that compare against what `bot.js` generates today for the same settings. *(done)*
+3. Display pool, privileged helper, bot home preparation; dry-run with fake `steam` and `tf_linux64` executables under `test/fake/`. *(done)*
+4. Auth (4.6): `lib/auth.js`, `lib/web.js` (router, headers, Host and Origin checks), `catpanel auth set-password | status | logout-all`. Tests: hashing, sessions (idle, absolute, persistence), CSRF, Host check, rate limit, bearer path, no secret in any log.
+5. IPC server (4.7): `catpanel-ipcd`, `lib/ipc.js`, peer matching, supervisor IPC events, `catpanel ipc ...`, autoexec segment name. Tests run against a client built from cathook's real SimpleIPC header when it is present (short and long commands, targeting, ring wrap, slot reuse after a long command, sweep, adoption, stuck lock), always on throwaway segment names, never `cathook_followbot_server`.
+6. Web UI (4.8) on top of 4 and 5; dry run shown in the UI.
+7. Steam start and log watcher on the real client, game start, preload staging, IPC with real cathook, restart policy. First real run: one bot, user present.
+8. Crash bundles, metrics.
+9. `catpanel setup` (one-time, replaces the install half of `start`), `catpanel update`; cut-over notes; old scripts stay until the user removes them.
 
 ## 6. Open questions for the user
 - Keep Node (default) or another stack?
 - Keep per-bot network namespaces (`ensure_bot_netns`) or run bots on the host network?
 - Keep the ban tracker, Discord webhooks, account generations (`accounts<N>.txt`) and the bot quota fill?
 - Single host only, or several machines?
+- (Answered 2026-12-23: Node; netns kept as `network.isolate`, default as today; ban tracker, webhooks, account generations and quota fill deferred; single host.)
+
+## 7. IPC protocol proposals (each needs a cathook change; the user decides)
+v2 does not depend on any of these. The 4 spare bytes after the magic number (offset 2,146,140, padding today) could carry a layout version, so either side can detect support without moving a field.
+1. **Process commands in number order:** loop `n = last_command + 1 .. command_count` over `commands[n % 510]` instead of slot order. This removes the dropped commands at the ring wrap; v2's wrap guard only makes them rare.
+2. **Fix the payload pool:** replace `CatMemoryPool`'s `shared_ptr` links with offsets, or write payloads into per-slot regions as v2 does. Today cathook's own `ipc_exec`, `ipc_exec_all` and `ipc_sync_all` with a command of 63 characters or more crash the game and leave the mutex locked for every peer.
+3. **Robust mutex** (`PTHREAD_MUTEX_ROBUST`), with `EOWNERDEAD` handled in `Connect` and `SendMessage` (boost throws on it today), so a crash inside a critical section frees the lock at once instead of after v2's 30 s.
+4. **Check the magic number and a layout version at connect,** and refuse a mismatched segment. cathook logs the magic but never checks it.
+5. **Publish commands with atomics:** store `command_number` with release and load it with acquire. `ProcessCommands` reads without the lock or a barrier today.
+6. **Heartbeat ownership by pid and start time:** the heartbeat thread checks only the pid, which is the pid inside the jail's PID namespace. Two jails can share one, so a game that resumes after its slot was freed and taken can keep writing into the new owner's slot.
