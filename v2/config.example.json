@@ -120,9 +120,13 @@
     },
     "client_initialized_game_delay_seconds": 8,
     "logged_in_game_delay_seconds": 10,
+    "login_timeout_seconds": 60,
     "login_ui_timeout_seconds": 0,
     "assume_ready_seconds": 0,
-    "startup_hard_timeout_seconds": 900
+    "startup_hard_timeout_seconds": 900,
+    "clear_logs": true,
+    "reset_on_runtime_error": true,
+    "reset_timeout_seconds": 120
   },
   "game": {
     "tf2_path": "/opt/steamapps/common/Team Fortress 2",
@@ -130,6 +134,7 @@
     "textmode": true,
     "launch_mode": "direct",
     "binary": "./tf_linux64",
+    "check_libraries": true,
     "console_log": true,
     "line_buffered": true,
     "line_buffer_library": null,
@@ -161,7 +166,8 @@
     "timeout_seconds": 300,
     "stale_seconds": 45,
     "identity_timeout_seconds": 60,
-    "missing_hard_limit_seconds": 180
+    "missing_hard_limit_seconds": 180,
+    "restart_unresponsive": true
   },
   "log": {
     "debug": false,

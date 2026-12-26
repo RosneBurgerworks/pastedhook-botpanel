@@ -60,6 +60,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
     link(path.join(FAKE_DIR, 'steam'), path.join(dirs.shared, 'steam.sh'));
     writeFile(path.join(dirs.shared, 'ubuntu12_32/steam'), '#!/bin/sh\nexit 0\n', 0o755);
     writeFile(path.join(dirs.shared, 'ubuntu12_32/steam-runtime/run.sh'), '#!/bin/sh\nexec "$@"\n', 0o755);
+    writeFile(path.join(dirs.shared, 'package/steam_client_ubuntu12.manifest'), '"ubuntu12"\n{\n\t"version"\t\t"1689034492"\n}\n', 0o644);
     writeFile(path.join(dirs.shared, 'public/README.txt'), 'fake Steam install for catpanel dry runs\n');
     writeFile(path.join(dirs.shared, 'linux64/steamclient.so'), 'fake 64-bit steamclient for catpanel dry runs\n', 0o755);
     link(path.join(FAKE_DIR, 'tf_linux64'), path.join(dirs.tf2, 'tf_linux64'));

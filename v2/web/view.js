@@ -176,3 +176,34 @@ export function parseBotId(text) {
 export function confirmed(expected, typed) {
     return String(typed ?? '').trim() === expected;
 }
+
+export function settingText(setting) {
+    return Array.isArray(setting.value) ? setting.value.join(', ') : String(setting.value ?? '');
+}
+
+export function settingInputValue(setting, raw) {
+    if (setting.type === 'boolean')
+        return { value: raw === true };
+    const text = String(raw ?? '').trim();
+    if (setting.type === 'integer') {
+        if (!/^[0-9]{1,9}$/.test(text))
+            return { error: `${setting.label}: give a whole number` };
+        return { value: Number(text) };
+    }
+    if (setting.type === 'integer[]') {
+        const parts = text.split(/[\s,]+/).filter(Boolean);
+        if (!parts.length || parts.some((part) => !/^[0-9]{1,9}$/.test(part)))
+            return { error: `${setting.label}: give whole numbers separated by commas` };
+        return { value: parts.map(Number) };
+    }
+    return { value: text };
+}
+
+export function changedSettings(settings, values) {
+    const changed = {};
+    for (const setting of settings) {
+        if (Object.hasOwn(values, setting.key) && JSON.stringify(values[setting.key]) !== JSON.stringify(setting.value))
+            changed[setting.key] = values[setting.key];
+    }
+    return changed;
+}

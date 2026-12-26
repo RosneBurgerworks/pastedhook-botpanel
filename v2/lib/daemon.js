@@ -11,6 +11,7 @@ import { readTail } from './log.js';
 import { IpcError, prepareCommand } from './ipc.js';
 import { readAccounts } from './accounts.js';
 import { updateConfigFile } from './config.js';
+import { applySettings, describeSettings, settingsText } from './settings.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection, selectionText } from '../web/view.js';
 
 const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
@@ -181,6 +182,32 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         return { body: { count, saved_to: savedTo, accounts: accountCount() } };
     }
 
+    const settingsFile = () => (configFile && mode !== 'dry' ? configFile : null);
+
+    function settingsView() {
+        return { body: { settings: describeSettings(config), saved_to: settingsFile() } };
+    }
+
+    function changeSettings(body) {
+        const result = applySettings(config, body?.settings);
+        if (result.error)
+            return { status: 400, body: { error: result.error } };
+        const file = settingsFile();
+        if (file && result.changed.length) {
+            try {
+                updateConfigFile(file, result.patch);
+            } catch (error) {
+                system.log.error(`settings not saved to ${file}: ${error.message}`);
+                return { status: 500, body: { error: `could not save ${file}: ${error.message}` } };
+            }
+        }
+        config = result.config;
+        system.applyConfig(config);
+        if (result.changed.length)
+            system.log.info(`settings changed over the API: ${settingsText(config, result.changed)}`, { saved_to: file });
+        return { body: { changed: result.changed, saved_to: file, settings: describeSettings(config) } };
+    }
+
     function botLog(name, lines) {
         const botId = parseBot(name);
         if (!botId)
@@ -253,6 +280,8 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         { method: 'POST', path: /^\/api\/bots\/start$/, access: 'user', handler: (ctx) => startSelection(ctx.body, 'start') },
         { method: 'POST', path: /^\/api\/bots\/restart$/, access: 'user', handler: (ctx) => startSelection(ctx.body, 'restart') },
         { method: 'POST', path: /^\/api\/bots\/terminate$/, access: 'user', handler: (ctx) => terminateSelection(ctx.body) },
+        { method: 'GET', path: /^\/api\/settings$/, access: 'user', handler: () => settingsView() },
+        { method: 'POST', path: /^\/api\/settings$/, access: 'user', handler: (ctx) => changeSettings(ctx.body) },
         { method: 'GET', path: /^\/api\/events$/, access: 'user', handler: (ctx) => streamEvents(ctx) },
         ...staticRoutes(WEB_DIR, WEB_FILES),
         { method: 'POST', path: /^\/api\/ipc\/unlock$/, access: 'user', handler: async () => {
@@ -260,9 +289,11 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             system.log.warn(`IPC mutex unlock requested over the API (was locked: ${result.was_locked})`);
             return { body: result };
         } },
-        { method: 'POST', path: /^\/api\/shutdown$/, access: 'user', handler: () => {
-            setImmediate(() => shutdown('shutdown requested over the API'));
-            return { status: 202, body: { ok: true, stopping: system.runners.size } };
+        { method: 'POST', path: /^\/api\/shutdown$/, access: 'user', handler: (ctx) => {
+            const keepBots = ctx.body?.keep_bots === true;
+            const leftRunning = keepBots ? [...system.runners.values()].filter((bot) => bot.canDetach()).map((bot) => bot.name) : [];
+            setImmediate(() => shutdown(keepBots ? 'shutdown requested over the API, bots left running' : 'shutdown requested over the API', { keepBots }));
+            return { status: 202, body: { ok: true, keep_bots: keepBots, left_running: leftRunning, stopping: system.runners.size - leftRunning.length } };
         } }
     ];
 
@@ -308,14 +339,14 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     let resolveDone;
     const done = new Promise((resolve) => { resolveDone = resolve; });
 
-    async function shutdown(reason) {
+    async function shutdown(reason, { keepBots = false } = {}) {
         if (shuttingDown)
             return shuttingDown;
         shuttingDown = (async () => {
             system.log.info(`daemon stopping: ${reason}`);
             server.close();
             server.closeAllConnections?.();
-            await system.close(config.bots.kill_grace_seconds * 1000 + 15000);
+            await system.close(config.bots.kill_grace_seconds * 1000 + 15000, { keepBots });
             if (readPidFile(files.pid) === process.pid) {
                 fs.rmSync(files.pid, { force: true });
                 fs.rmSync(files.info, { force: true });
@@ -329,12 +360,16 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'])
         process.on(signal, () => shutdown(`signal ${signal}`));
 
+    const adopted = await system.adoptRecorded();
+    const adoptedIds = new Set(adopted.map((result) => botIdFromName(result.bot)));
     for (const botId of config.bots.autostart) {
+        if (adoptedIds.has(botId))
+            continue;
         if (mode !== 'dry' && !config.bots.real_launch) {
             system.log.warn(`not autostarting b${botId}: bots.real_launch is false`);
             continue;
         }
         system.runner(botId).start('autostart');
     }
-    return { info, system, shutdown, done, server, web };
+    return { info, system, shutdown, done, server, web, adopted };
 }

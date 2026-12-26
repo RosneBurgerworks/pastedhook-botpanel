@@ -24,6 +24,14 @@ export class StartScheduler {
         this.closed = false;
     }
 
+    configure({ concurrency, maxStarting, bootDelayMs, waveDelayMs }) {
+        this.concurrency = Math.max(1, concurrency);
+        this.maxStarting = Math.max(1, maxStarting);
+        this.bootDelayMs = Math.max(0, bootDelayMs);
+        this.waveDelayMs = Math.max(0, waveDelayMs);
+        this.schedule();
+    }
+
     order() {
         return [...this.waiting.keys()].sort((a, b) => (this.lastBootAt.get(a) ?? 0) - (this.lastBootAt.get(b) ?? 0) || b - a);
     }

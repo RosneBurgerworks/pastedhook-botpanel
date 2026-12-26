@@ -56,5 +56,7 @@ export const stopAll = () => call('POST', '/api/bots/stop_all', { confirm: CONFI
 export const startBots = (bots) => call('POST', '/api/bots/start', { bots });
 export const restartBots = (bots) => call('POST', '/api/bots/restart', { bots, confirm: CONFIRM_RESTART_ALL });
 export const setBotCount = (count) => call('POST', '/api/bots/count', { count });
+export const getSettings = () => call('GET', '/api/settings');
+export const saveSettings = (settings) => call('POST', '/api/settings', { settings });
 export const exec = (name, cmd) => call('POST', '/api/ipc/exec', { bot: name, cmd });
 export const execAll = (cmd) => call('POST', '/api/ipc/exec_all', { cmd, confirm: CONFIRM_EXEC_ALL });

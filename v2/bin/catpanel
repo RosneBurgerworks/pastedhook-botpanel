@@ -22,6 +22,8 @@ import { expandHome } from '../lib/paths.js';
 import { findExecutable } from '../lib/network.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection } from '../web/view.js';
 import { updateConfigFile } from '../lib/config.js';
+import { applySettings, coerceSetting, describeSettings, isRuntimeSetting, RUNTIME_SETTINGS } from '../lib/settings.js';
+import { recordedBots } from '../lib/records.js';
 import { builtCathookLibrary, cathookBuildSteps, cathookSourceCandidates, describePull, findCathookSource, gitState, installCathook, pullFastForward, staleTargets, sudoInstallSteps, syncBuildCopy, writableDirectory } from '../lib/update.js';
 import { createInterface } from 'node:readline';
 
@@ -45,13 +47,17 @@ commands:
                         --restart restarts a running panel, which stops its bots; --yes, --no-root)
   start                 start the daemon in the background (--foreground to stay attached); a real start first builds
                         catpanel-ipcd if needed and runs preflight for bots.autostart (--force skips both)
-  stop                  stop the daemon and every bot it supervises
+  stop                  stop the daemon and every bot it supervises (--keep-bots leaves the bots running; the
+                        next catpanel start adopts the running ones and starts again the ones that were starting)
+  reload                restart the daemon and keep the bots: stop --keep-bots, then start (picks up new panel code)
   status                show the daemon and bot states (exit 3 when not running)
   restart <bots>        start or restart bots: b<N> or N, a range like 1-32 or b1-b32, a list like 1,4,7, or all
                         (every bot slot); bots without an account line are skipped and named
   terminate <bots>      stop bots (the same forms)
   bots [N]              show the number of bot slots, or set it to N (b1 to bN, listed even when idle); saved to
                         the config file, like the old panel's quota
+  settings [KEY [VALUE]] show the settings the panel can change while it runs, or set one (the UI's Settings);
+                        saved to the config file, and applied at once when the panel runs
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
   preflight             read-only checks before a real start of one bot (--bot N, default 1; exit 1 when one fails)
@@ -96,7 +102,7 @@ function parseArgs(argv) {
             if (!valued.has(name))
                 throw new UsageError(`unknown option ${name}`);
             options[name.replace(/^-+/, '')] = value;
-        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin', '--plan', '--no-pull', '--no-cathook', '--restart', '--continued'].includes(arg)) {
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin', '--plan', '--no-pull', '--no-cathook', '--restart', '--continued', '--keep-bots'].includes(arg)) {
             options[arg.replace(/^-+/, '')] = true;
         } else if (arg.startsWith('-')) {
             throw new UsageError(`unknown option ${arg}`);
@@ -264,9 +270,15 @@ async function commandStop(options) {
         console.log('catpanel is not running');
         return EXIT.ok;
     }
+    const keepBots = Boolean(options['keep-bots']);
+    let leftRunning = [];
     try {
-        await api(daemon, 'POST', '/api/shutdown');
+        leftRunning = (await api(daemon, 'POST', '/api/shutdown', { keep_bots: keepBots })).left_running ?? [];
     } catch (error) {
+        if (keepBots) {
+            console.error(`shutdown request failed (${error.message}); not sending SIGTERM, which would stop the bots`);
+            return EXIT.error;
+        }
         console.error(`shutdown request failed (${error.message}); sending SIGTERM to ${daemon.pid}`);
         process.kill(daemon.pid, 'SIGTERM');
     }
@@ -277,8 +289,18 @@ async function commandStop(options) {
         console.error(`catpanel pid ${daemon.pid} is still running after the shutdown deadline`);
         return EXIT.error;
     }
-    console.log(`catpanel stopped (pid ${daemon.pid})`);
+    console.log(`catpanel stopped (pid ${daemon.pid})${keepBots ? `; ${leftRunning.length ? `left running: ${leftRunning.join(' ')}; catpanel start adopts them` : 'no bot was running'}` : ''}`);
     return EXIT.ok;
+}
+
+async function commandReload(options) {
+    const { config } = resolve(options);
+    if (daemonInfo(config).pid) {
+        const stopped = await commandStop({ ...options, 'keep-bots': true });
+        if (stopped !== EXIT.ok)
+            return stopped;
+    }
+    return commandStart(options);
 }
 
 async function commandBot(options, action) {
@@ -341,6 +363,48 @@ async function commandBots(options) {
     return EXIT.ok;
 }
 
+async function commandSettings(options) {
+    const [, key, ...rest] = options.positional;
+    const { config, mode, configFile } = resolve(options);
+    const daemon = daemonInfo(config);
+    const list = async () => (daemon.pid ? (await api(daemon, 'GET', '/api/settings')).settings : describeSettings(config));
+    if (key === undefined) {
+        const settings = await list();
+        if (options.json) {
+            console.log(JSON.stringify(settings, null, 2));
+            return EXIT.ok;
+        }
+        for (const setting of settings)
+            console.log(`${setting.key} = ${JSON.stringify(setting.value)}    ${setting.label}; applies: ${setting.applies}`);
+        if (!daemon.pid)
+            console.log('(read from the config file: catpanel is not running)');
+        return EXIT.ok;
+    }
+    if (!isRuntimeSetting(key))
+        throw new UsageError(`${key} is not one of the settings: ${RUNTIME_SETTINGS.map((setting) => setting.key).join(', ')}`);
+    if (!rest.length) {
+        const setting = (await list()).find((entry) => entry.key === key);
+        console.log(options.json ? JSON.stringify(setting, null, 2) : `${key} = ${JSON.stringify(setting.value)}    ${setting.doc}`);
+        return EXIT.ok;
+    }
+    const value = coerceSetting(key, rest.join(' '));
+    if (daemon.pid) {
+        const result = await api(daemon, 'POST', '/api/settings', { settings: { [key]: value } });
+        const now = result.settings.find((entry) => entry.key === key);
+        console.log(`${key} = ${JSON.stringify(now.value)}${result.changed.length ? '' : ' (unchanged)'}${result.saved_to ? `, saved to ${result.saved_to}` : ' (not saved to a file)'}`);
+        return EXIT.ok;
+    }
+    if (mode === 'dry')
+        throw new UsageError('settings KEY VALUE needs a running dry-run daemon (catpanel start --dry-run)');
+    const checked = applySettings(config, { [key]: value });
+    if (checked.error)
+        throw new UsageError(checked.error);
+    const file = configFile ?? (options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH);
+    updateConfigFile(file, checked.patch);
+    console.log(`${key} = ${JSON.stringify(value)}, saved to ${file}; catpanel start uses it`);
+    return EXIT.ok;
+}
+
 function commandLogs(options) {
     const name = options.positional[1];
     if (!name || !/^(b)?[0-9]{1,3}$/.test(name))
@@ -399,7 +463,10 @@ const GENERAL_CHECKS = new Set(['web_password', 'ipc_binary']);
 async function startChecks(config) {
     if (!ensureIpcd(config, { quiet: true }))
         return false;
-    const bots = config.bots.autostart;
+    const adopting = new Set(recordedBots(config));
+    const bots = config.bots.autostart.filter((botId) => !adopting.has(botId));
+    if (adopting.size)
+        console.log(`left running by the last panel: ${[...adopting].map((botId) => `b${botId}`).join(' ')} (adopted at start, so not checked)`);
     const reports = [];
     for (const botId of bots.length ? bots : [1])
         reports.push(await runPreflight(config, { botId, mode: 'real', host: { repoHelper: REPO_HELPER } }));
@@ -1063,6 +1130,7 @@ async function main(argv) {
     switch (command) {
     case 'start': return commandStart(options);
     case 'stop': return commandStop(options);
+    case 'reload': return commandReload(options);
     case 'status': return commandStatus(options);
     case 'restart': return commandBot(options, 'restart');
     case 'terminate': return commandBot(options, 'terminate');
@@ -1071,6 +1139,7 @@ async function main(argv) {
     case 'preflight': return commandPreflight(options);
     case 'setup': return commandSetup(options);
     case 'bots': return commandBots(options);
+    case 'settings': return commandSettings(options);
     case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);

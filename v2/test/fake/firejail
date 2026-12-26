@@ -94,6 +94,9 @@ if (join !== null) {
     }
     const visible = visiblePaths(home);
     run(command.map((arg) => privateTmp(tmp, arg, visible).replace(/\bLD_PRELOAD=/g, 'CATPANEL_FAKE_PRELOAD=')), { ...process.env, CATPANEL_FAKE_HOME: home || '' }, () => {});
+} else if (option('name') === null && command.at(-1) === '--reset') {
+    const home = option('private');
+    run(command, { ...process.env, HOME: home || process.env.HOME, CATPANEL_FAKE_HOME: home || '' }, () => {});
 } else {
     const name = option('name');
     if (!name || !/^b[0-9]{1,3}$/.test(name)) {

@@ -210,9 +210,30 @@ export class DisplayPool {
             await this.stopServer(server);
     }
 
-    async releaseAll() {
-        for (const botId of [...this.assignments.keys()])
-            await this.release(botId);
+    async releaseAll({ keep = new Set() } = {}) {
+        for (const botId of [...this.assignments.keys()]) {
+            if (!keep.has(botId))
+                await this.release(botId);
+        }
+    }
+
+    adopt(botId, number) {
+        if (this.assignments.has(botId))
+            return this.describe(botId);
+        const plan = displayPlan(this.display, botId, this.occupancy());
+        if (plan?.kind !== 'shared') {
+            const known = this.servers.get(number);
+            if (!known || !pidAlive(known.pid)) {
+                const files = this.paths(number);
+                const lockPid = readPid(files.lock);
+                if (!lockPid || !pidAlive(lockPid) || readPid(files.pidFile) !== lockPid)
+                    return null;
+                this.servers.set(number, { number, pid: lockPid, adopted: true, child: null });
+                this.log('info', `adopted Xvfb :${number} pid=${lockPid} from ${files.pidFile}`);
+            }
+        }
+        this.assignments.set(botId, number);
+        return this.describe(botId);
     }
 
     status() {

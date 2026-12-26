@@ -18,7 +18,10 @@ export function policyFromConfig(config) {
         steamStartupMs: config.steam.startup_hard_timeout_seconds * 1000,
         steamAssumeReadyMs: config.steam.assume_ready_seconds * 1000,
         gameDelayMs: config.steam.client_initialized_game_delay_seconds * 1000,
-        gameReadyMs: config.ipc.timeout_seconds * 1000
+        gameReadyMs: config.ipc.timeout_seconds * 1000,
+        steamLoginMs: config.steam.login_timeout_seconds * 1000,
+        steamLoginUiMs: config.steam.login_ui_timeout_seconds * 1000,
+        webhelperCleanupMs: config.steam.webhelper.cleanup ? config.steam.webhelper.cleanup_seconds * 1000 : null
     });
 }
 
@@ -93,6 +96,29 @@ function begin(state, at, policy, reason, effects = []) {
     return { state: queued, effects: [...effects, { type: 'clear_timers' }, { type: 'request_slot' }] };
 }
 
+function runningEffects(policy) {
+    const effects = [{ type: 'set_timer', name: 'stable', ms: policy.stableMs }];
+    if (policy.webhelperCleanupMs !== null && policy.webhelperCleanupMs !== undefined)
+        effects.push({ type: 'set_timer', name: 'webhelper_cleanup', ms: policy.webhelperCleanupMs });
+    return effects;
+}
+
+function adopt(state, event, at, policy) {
+    const saved = event.restore || {};
+    const restored = {
+        ...state,
+        attempt: Number.isSafeInteger(saved.attempt) ? saved.attempt : state.attempt,
+        failures: Array.isArray(saved.failures) ? saved.failures.filter((time) => at - time < policy.windowMs) : [],
+        steamid32: saved.steamid32 ?? null,
+        display: saved.display ?? null,
+        processes: { steam: Boolean(event.processes?.steam), game: Boolean(event.processes?.game) }
+    };
+    if (event.resume)
+        return { state: { ...transition(restored, 'running', at, event.reason || 'adopted after a panel restart'), since: saved.since ?? at }, effects: [{ type: 'clear_timers' }, ...runningEffects(policy)] };
+    const next = event.wanted ? { name: 'restart', reason: event.reason } : { name: 'idle', reason: event.reason };
+    return stopTo(restored, at, policy, next, event.reason || 'adopted after a panel restart');
+}
+
 function fail(state, at, policy, reason) {
     const failures = state.failures.filter((time) => at - time < policy.windowMs);
     const counted = { ...state, failures: [...failures, at] };
@@ -158,6 +184,10 @@ export function step(state, event, policy) {
         const effects = [{ type: 'spawn_steam', display: event.display }, { type: 'set_timer', name: 'steam_startup', ms: policy.steamStartupMs }];
         if (policy.steamAssumeReadyMs > 0)
             effects.push({ type: 'set_timer', name: 'steam_assume_ready', ms: policy.steamAssumeReadyMs });
+        if (policy.steamLoginMs > 0)
+            effects.push({ type: 'set_timer', name: 'steam_login', ms: policy.steamLoginMs });
+        if (policy.steamLoginUiMs > 0)
+            effects.push({ type: 'set_timer', name: 'steam_login_ui', ms: policy.steamLoginUiMs });
         return { state: transition(state, 'steam_starting', at, null, { display: event.display }), effects };
     }
     case 'display_failed':
@@ -181,6 +211,14 @@ export function step(state, event, policy) {
             state: transition(state, 'steam_ready', at, null, { steamid32: event.steamid32 ?? null }),
             effects: [{ type: 'clear_timers' }, { type: 'set_timer', name: 'game_delay', ms: policy.gameDelayMs }]
         };
+    case 'steam_update_download':
+        if (state.name !== 'steam_starting' || !(policy.steamLoginMs > 0))
+            return unchanged(state);
+        return { state, effects: [{ type: 'set_timer', name: 'steam_login', ms: policy.steamLoginMs }] };
+    case 'steam_login_ui_missing':
+        return state.name === 'steam_starting' ? fail(state, at, policy, `Steam login UI did not appear within ${policy.steamLoginUiMs / 1000}s (no logs/steamui_login.txt); its webhelper caches are cleared before the next start`) : unchanged(state);
+    case 'adopt':
+        return state.name === 'idle' ? adopt(state, event, at, policy) : unchanged(state);
     case 'auth_invalid':
         return ACTIVE.has(state.name) ? terminal(state, at, policy, 'auth_invalid', 'Steam rejected the password (E5); not retrying') : unchanged(state);
     case 'account_disabled':
@@ -200,7 +238,7 @@ export function step(state, event, policy) {
             return unchanged(state);
         return {
             state: transition(state, 'running', at, event.source || null),
-            effects: [{ type: 'clear_timers' }, { type: 'set_timer', name: 'stable', ms: policy.stableMs }]
+            effects: [{ type: 'clear_timers' }, ...runningEffects(policy)]
         };
     case 'steam_exited':
     case 'game_exited': {
@@ -224,6 +262,12 @@ function onTimer(state, event, at, policy) {
     switch (event.name) {
     case 'steam_startup':
         return state.name === 'steam_starting' ? fail(state, at, policy, `Steam not ready after ${policy.steamStartupMs / 1000}s`) : unchanged(state);
+    case 'steam_login':
+        return state.name === 'steam_starting' ? fail(state, at, policy, `Steam not logged in within ${policy.steamLoginMs / 1000}s (steam.login_timeout_seconds)`) : unchanged(state);
+    case 'steam_login_ui':
+        return state.name === 'steam_starting' ? { state, effects: [{ type: 'check_login_ui' }] } : unchanged(state);
+    case 'webhelper_cleanup':
+        return state.name === 'running' ? { state, effects: [{ type: 'webhelper_cleanup' }] } : unchanged(state);
     case 'steam_assume_ready':
         return state.name === 'steam_starting' ? step(state, { type: 'steam_ready', at, steamid32: state.steamid32 }, policy) : unchanged(state);
     case 'game_delay':

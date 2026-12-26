@@ -5,8 +5,18 @@ import { StartScheduler } from './scheduler.js';
 import { BotRunner } from './runner.js';
 import { botName } from './paths.js';
 import { IpcServer, matchPeers, readNspids, readProcTable } from './ipc.js';
+import { recordedBots } from './records.js';
 
 const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
+
+export function schedulerOptions(config) {
+    return {
+        concurrency: config.scheduler.steam_boot_concurrency,
+        maxStarting: config.scheduler.max_starting,
+        bootDelayMs: config.scheduler.steam_boot_delay_seconds * 1000,
+        waveDelayMs: config.scheduler.start_delay_seconds * 1000
+    };
+}
 
 export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = null, startIpc = true }) {
     const logOptions = { dir: config.paths.logs_dir, debug: config.log.debug, maxBytes: config.log.max_bytes, keep: config.log.keep, echo };
@@ -46,11 +56,9 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         ipcTimer.unref?.();
     }
 
+    let current = config;
     const scheduler = new StartScheduler({
-        concurrency: config.scheduler.steam_boot_concurrency,
-        maxStarting: config.scheduler.max_starting,
-        bootDelayMs: config.scheduler.steam_boot_delay_seconds * 1000,
-        waveDelayMs: config.scheduler.start_delay_seconds * 1000,
+        ...schedulerOptions(config),
         onGrant: (botId, attempt) => runners.get(botId)?.dispatch({ type: 'slot_granted', attempt })
     });
 
@@ -59,7 +67,7 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
             throw new Error(`invalid bot id ${botId}`);
         if (!runners.has(botId)) {
             const logger = createLogger({ ...logOptions, name: botName(botId), fields: { bot: botName(botId) } });
-            const bot = new BotRunner({ botId, config, displays, rootctl, logger, ipc, scheduler, mode, extraEnv });
+            const bot = new BotRunner({ botId, config: current, displays, rootctl, logger, ipc, scheduler, mode, extraEnv });
             bot.on('transition', (entry) => scheduler.observe(botId, entry.to));
             runners.set(botId, bot);
         }
@@ -69,6 +77,8 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
     async function stopAll(timeoutMs) {
         const waits = [];
         for (const bot of runners.values()) {
+            if (bot.detached)
+                continue;
             bot.stop('daemon shutdown');
             waits.push(bot.waitFor((state) => RESTING.has(state.name), timeoutMs).catch((error) => log.error(error.message)));
         }
@@ -76,18 +86,44 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         await Promise.all([...runners.values()].map((bot) => bot.chain));
     }
 
-    async function close(timeoutMs = 30000) {
+    async function close(timeoutMs = 30000, { keepBots = false } = {}) {
+        const kept = keepBots ? [...runners.values()].filter((bot) => bot.detach()) : [];
         await stopAll(timeoutMs);
         scheduler.close();
         clearInterval(ipcTimer);
-        const remaining = await ipc.drain().catch(() => 0);
-        const stopped = await ipc.stop({ unlink: true, force: true });
-        if (stopped.re === 'exit')
-            log.info(`catpanel-ipcd stopped${stopped.unlinked ? `, /dev/shm/${config.ipc.name} removed` : ''}${remaining ? ` (${remaining} peer slot(s) not belonging to a running bot were still marked live)` : ''}`);
-        await displays.releaseAll();
+        if (kept.length) {
+            await ipc.stop({ unlink: false });
+            log.info(`catpanel-ipcd stopped; /dev/shm/${current.ipc.name} stays for the ${kept.length} bot(s) left running`, { bots: kept.map((bot) => bot.name) });
+        } else {
+            const remaining = await ipc.drain().catch(() => 0);
+            const stopped = await ipc.stop({ unlink: true, force: true });
+            if (stopped.re === 'exit')
+                log.info(`catpanel-ipcd stopped${stopped.unlinked ? `, /dev/shm/${current.ipc.name} removed` : ''}${remaining ? ` (${remaining} peer slot(s) not belonging to a running bot were still marked live)` : ''}`);
+        }
+        await displays.releaseAll({ keep: new Set(kept.map((bot) => bot.botId)) });
         for (const bot of runners.values())
             bot.close();
         log.close();
+        return { kept: kept.map((bot) => bot.name) };
+    }
+
+    async function adoptRecorded() {
+        const results = [];
+        for (const botId of recordedBots(current)) {
+            try {
+                const result = await runner(botId).adopt();
+                if (result)
+                    results.push(result);
+            } catch (error) {
+                log.error(`b${botId}: adoption after the panel restart failed: ${error.message}`);
+            }
+        }
+        if (results.length) {
+            const resumed = results.filter((result) => result.resumed).map((result) => result.bot);
+            const other = results.filter((result) => !result.resumed).map((result) => `${result.bot} (was ${result.previous})`);
+            log.info(`after the panel restart: ${resumed.length ? `adopted ${resumed.join(' ')} running` : 'no running bot to adopt'}${other.length ? `; stopping or restarting ${other.join(', ')}` : ''}`);
+        }
+        return results;
     }
 
     function summary() {
@@ -106,5 +142,12 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         return true;
     }
 
-    return { config, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc };
+    function applyConfig(next) {
+        current = next;
+        scheduler.configure(schedulerOptions(next));
+        for (const bot of runners.values())
+            bot.applyConfig(next);
+    }
+
+    return { get config() { return current; }, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc, applyConfig, adoptRecorded };
 }

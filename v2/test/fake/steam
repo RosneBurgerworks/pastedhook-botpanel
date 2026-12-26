@@ -35,6 +35,15 @@ say(`Steam logging initialized: directory: ${logsDir}`);
 say(`${stamp()} fake steam: argv ${shown.join(' ')}`);
 say(`${stamp()} fake steam: credential env ${credentialEnv ? 'STILL SET' : 'cleared'}, hardware env ${hardwareEnv ? 'PRESENT' : 'absent'}, password ${hasPassword ? 'received' : 'missing'}`);
 
+const resetMarker = path.join(process.env.HOME || '.', '.fake-steam-reset');
+if (args.includes('--reset')) {
+    fs.writeFileSync(resetMarker, 'reset\n');
+    say(`${stamp()} fake steam: reset the runtime`);
+    process.exit(0);
+}
+if (process.env.CATPANEL_FAKE_STEAM_RUNTIME_ERROR === '1' && !fs.existsSync(resetMarker))
+    setTimeout(() => say('Error: You are missing the following 32-bit libraries, and Steam may not run:'), stepMs);
+
 const accountId = (Number.parseInt(crypto.createHash('sha256').update(login).digest('hex').slice(0, 8), 16) % 900000000) + 100000000;
 const timeline = [];
 if (!login || !hasPassword) {

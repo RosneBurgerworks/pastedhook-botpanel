@@ -219,3 +219,110 @@ test('three fake bots under the start scheduler: two boot Steam at a time, 1 s a
         fs.rmSync(baseDir, { recursive: true, force: true });
     }
 });
+
+test('a panel restart keeps the bots: a running bot is adopted with its pids and IPC peer, one that died meanwhile starts again, and both stop cleanly', async () => {
+    const baseDir = tmp();
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1, 2] });
+    const config = validateConfig(mergeConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } }, { scheduler: { start_delay_seconds: 0, steam_boot_delay_seconds: 0 } }));
+    const first = createBotSystem({ config, mode: 'dry', extraEnv: environment.env });
+    let second = null;
+    const pids = [];
+    try {
+        const [one, two] = [first.runner(1), first.runner(2)];
+        one.start('adoption test');
+        two.start('adoption test');
+        await Promise.all([one.waitFor('running', 60000), two.waitFor('running', 60000)]);
+        const kept = { steam: one.children.steam.pid, game: one.children.game.pid };
+        const dead = { steam: two.children.steam.pid, game: two.children.game.pid };
+        pids.push(...Object.values(kept), ...Object.values(dead));
+        const attempt = one.state.attempt;
+        const display = one.state.display;
+        const closed = await first.close(30000, { keepBots: true });
+        assert.deepEqual(closed.kept, ['b1', 'b2']);
+        assert.ok(Object.values(kept).every(pidAlive), 'Steam and TF2 outlive the panel');
+        const recordFile = path.join(config.paths.runtime_dir, 'bots', 'b1.json');
+        const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+        assert.equal(record.clean, true);
+        assert.equal(record.state.name, 'running');
+        assert.equal(fs.statSync(recordFile).mode & 0o777, 0o600);
+        assert.ok(!fs.readFileSync(recordFile, 'utf8').includes('made-up'), 'no password in the record');
+        for (const pid of Object.values(dead))
+            process.kill(-pid, 'SIGKILL');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+
+        second = createBotSystem({ config, mode: 'dry', extraEnv: environment.env });
+        const adopted = await second.adoptRecorded();
+        assert.deepEqual(adopted, [{ bot: 'b1', resumed: true, previous: 'running' }, { bot: 'b2', resumed: false, previous: 'running' }]);
+        const [again, restarted] = [second.runner(1), second.runner(2)];
+        assert.equal(again.state.name, 'running');
+        assert.equal(again.state.attempt, attempt);
+        assert.equal(again.state.display, display);
+        assert.deepEqual(again.status().pids, kept);
+        assert.equal(again.status().adopted, true);
+        await restarted.waitFor((state) => state.name === 'running' && state.attempt > attempt, 60000);
+        pids.push(restarted.children.steam.pid, restarted.children.game.pid);
+        const deadline = Date.now() + 20000;
+        while (again.status().ipc?.name !== 'fake b1' && Date.now() < deadline)
+            await new Promise((resolve) => setTimeout(resolve, 200));
+        assert.equal(again.status().ipc?.name, 'fake b1', 'the adopted TF2 is matched to its IPC peer again');
+        assert.equal(again.state.name, 'running');
+        await second.stopAll(30000);
+        assert.equal(again.state.name, 'idle');
+        assert.equal(restarted.state.name, 'idle');
+        assert.ok(!pids.some(pidAlive), 'no process left');
+        assert.deepEqual(fs.readdirSync(path.join(config.paths.runtime_dir, 'bots')), [], 'records are removed once a bot is released');
+    } finally {
+        for (const pid of pids) {
+            try {
+                process.kill(-pid, 'SIGKILL');
+            } catch {
+            }
+        }
+        await (second ?? first).close().catch(() => {});
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('a Steam runtime error fails the start, and the retry runs steam --reset in the jail before Steam starts again', async () => {
+    const baseDir = tmp();
+    const bots = system(baseDir, { extraEnv: { CATPANEL_FAKE_STEAM_RUNTIME_ERROR: '1' }, overrides: { restart: { delays_seconds: [0] } } });
+    const bot = bots.runner(1);
+    try {
+        bot.start('reset test');
+        await bot.waitFor((state) => state.name === 'running', 60000);
+        assert.equal(bot.state.attempt, 2, 'the first start failed on the runtime error');
+        const records = fs.readFileSync(bot.logger.file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+        assert.ok(records.some((record) => /Steam reported: .*32-bit libraries.*runs steam --reset first/.test(record.msg)));
+        const finished = records.find((record) => record.msg === 'steam --reset finished');
+        assert.ok(finished && JSON.stringify(finished).includes('"code":0'), JSON.stringify(finished));
+        assert.match(fs.readFileSync(bot.raw.steam.file, 'utf8'), /fake steam: reset the runtime/);
+        assert.ok(!fs.existsSync(path.join(bots.config.paths.runtime_dir, 'spool', 'b1.reset.out')));
+    } finally {
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('ipc.restart_unresponsive off leaves a bot whose IPC peer is lost running; switched on, the next poll restarts it', async () => {
+    const baseDir = tmp();
+    const bots = system(baseDir);
+    const bot = bots.runner(1);
+    try {
+        bot.start('toggle test');
+        await bot.waitFor('running', 60000);
+        const off = validateConfig(mergeConfig(bots.config, { ipc: { restart_unresponsive: false } }));
+        bots.applyConfig(off);
+        const later = Date.now() + 600000;
+        bot.observeIpc(null, later);
+        assert.equal(bot.state.name, 'running');
+        bots.applyConfig(validateConfig(mergeConfig(off, { ipc: { restart_unresponsive: true } })));
+        bot.observeIpc(null, later + 1000);
+        assert.equal(bot.state.name, 'stopping');
+        assert.match(bot.state.reason, /^IPC lost: IPC peer missing or stale/);
+        const log = fs.readFileSync(bot.logger.file, 'utf8');
+        assert.match(log, /left running because ipc\.restart_unresponsive is off/);
+    } finally {
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});

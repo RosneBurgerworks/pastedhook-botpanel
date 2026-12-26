@@ -165,3 +165,15 @@ test('max_starting holds a slot from preparing until running, on top of the Stea
     assert.deepEqual(granted, [3, 2, 1]);
     assert.deepEqual(scheduler.describe().starting, ['b1', 'b2']);
 });
+
+test('configure applies new limits to bots that are already waiting', () => {
+    const { scheduler, advance, bots } = harness({ concurrency: 1, bootDelayMs: 3000, waveDelayMs: 0 });
+    for (const botId of [1, 2, 3])
+        scheduler.request(botId, 1);
+    advance(60000);
+    assert.deepEqual(bots(), [3], 'one boot slot');
+    scheduler.configure({ concurrency: 3, maxStarting: 3, bootDelayMs: 0, waveDelayMs: 0 });
+    advance(0);
+    assert.deepEqual(bots(), [3, 2, 1]);
+    assert.deepEqual(scheduler.describe().limits, { max_starting: 3, steam_boot_concurrency: 3, steam_boot_delay_seconds: 0, start_delay_seconds: 0 });
+});

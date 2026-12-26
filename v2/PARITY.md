@@ -18,10 +18,10 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | max concurrent bots (`/api/concurrent`, 3) | bots starting at once, until they run | ✓ `scheduler.max_starting` (3), held from preparing until running; the old panel held it until a stable run |
 | bot numbers | per row only | ✓ `b5`, `5`, `1-32`, `b1-b32`, `1,4,7` and `all` in the start box, `catpanel restart`, `catpanel terminate` and setup; bots without an account line are named and skipped |
 | IPC console (`/api/direct`: exec, exec_all, query, squery, echo) | | ✓ UI exec and exec all, `catpanel ipc console` with the old JSON lines |
-| auto-restart toggle (`#autorestart-bots`, `/api/bot/:bot/autorestart`) | restart bots that stop answering | ✗ (B) |
+| auto-restart toggle (`#autorestart-bots`, `/api/bot/:bot/autorestart`) | restart bots that stop answering | ✓ `ipc.restart_unresponsive`, in the UI's Settings; the daemon decides, where the old box worked only while a browser had the page open |
 | ban tracker toggle and data (`#ban-tracker-enabled`, Steam Web API key) | | ✗ (C) |
-| Steam login timeout (`auto_restart_steam_if_not_logged_within`, 60 s, `#steam-login-timeout`) | restart a Steam that sits at the login screen | ✗ (B): `steam.login_ui_timeout_seconds` exists but is off and not read |
-| runtime settings (`/api/config/:option`, saved in `ch-settings.json`) | change settings from the UI without a restart | ✗ (B): settings saved to the v2 config file |
+| Steam login timeout (`auto_restart_steam_if_not_logged_within`, 60 s, `#steam-login-timeout`) | restart a Steam that has not logged in | ✓ `steam.login_timeout_seconds` (60), in the UI's Settings; an update download starts the count again |
+| runtime settings (`/api/config/:option`, saved in `ch-settings.json`) | change settings from the UI without a restart | ✓ Settings in the UI, `GET`/`POST /api/settings`, `catpanel settings KEY VALUE`; applied at once and saved to the config file |
 | `/api/health`, `/api/state`, `/api/list` | | ✓ |
 
 ## Running bots (`bot.js`, `botmanager.js`)
@@ -35,13 +35,13 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | SDK64 repair (`~/.steam/sdk64`) | ✓ |
 | per-bot network namespace, NordVPN check, `--nonordvpnrisk` | ✓ `network.isolate`, `network.require_vpn` |
 | Xvfb per bot or chunked displays | ✓ |
-| keeping bots across a panel restart (adopt running Steam and TF2) | ✗ (B) |
-| Steam login-UI timeout | ✗ (B) |
-| steamwebhelper cleanup (off by default in the old config too) | ✗ (B) |
-| VGUI client version warning | ✗ (B) |
-| `ldd` dependency check | ✗ (B) |
-| Steam `--reset` path | ✗ (B); the command builder and its golden test exist |
-| clearing old Steam logs before a start | ✗ (B) |
+| keeping bots across a panel restart (adopt running Steam and TF2) | ✓ `catpanel stop --keep-bots`, `catpanel reload`, and after a daemon crash: running bots are adopted, the rest started again |
+| Steam login-UI timeout | ✓ `steam.login_ui_timeout_seconds`, off as in the old panel: with `-login` and `-vgui` Steam writes no `steamui_login.txt` |
+| steamwebhelper cleanup (off by default in the old config too) | ✓ `steam.webhelper.cleanup`, off |
+| VGUI client version warning | ✓ preflight `steam_vgui` and the bot log |
+| `ldd` dependency check | ✓ preflight `tf2_libraries` and before each start (`game.check_libraries`) |
+| Steam `--reset` path | ✓ after a Steam Runtime or library error the retry runs the jailed `steam --reset` first |
+| clearing old Steam logs before a start | ✓ `steam.clear_logs` |
 | TF2 launch through Steam (`-applaunch 440`) | ✗ (later, on request); v2 starts TF2 directly in the jail |
 | account generations (`accounts<N>.txt`) | ✗ (C) |
 | Discord webhooks | ✗ (C) |
@@ -60,6 +60,6 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 ## Order
 
 - **A, done 2026-12-24: running many bots.** Bot slots (`bots.count`) shown idle in the table and set from the UI or the CLI, saved to the config file; ranges and lists (`1-32`, `b1-b32`, `1,4,7`, `all`) in the start box, `catpanel restart`, `catpanel terminate` and setup; Start all; Restart all with a typed confirmation; `scheduler.max_starting` (the old max concurrent bots, 3); bots without an account line refused up front.
-- **B: running them unattended.** Settings changed from the UI and saved; the Steam login-UI timeout; the auto-restart toggle; keeping bots across a panel restart; the remaining `bot.js` checks (webhelper cleanup, VGUI warning, `ldd`, `--reset`, log clearing).
+- **B, done 2026-12-26: running them unattended.** Settings changed from the UI and saved (`lib/settings.js`); the Steam login timeout and the login-UI timeout; the auto-restart toggle; keeping bots across a panel restart (`catpanel stop --keep-bots`, `catpanel reload`, adoption after a crash); the remaining `bot.js` checks (webhelper cleanup, VGUI warning, `ldd`, `--reset`, log clearing).
 - **C: the extras.** Ban tracker, Discord webhooks, account generations, navmesh sync, system packages in setup.
 - **Phase 8:** crash bundles and metrics.

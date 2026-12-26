@@ -3,12 +3,12 @@ import path from 'node:path';
 import { readAccounts, accountForBot } from './accounts.js';
 import { readAuthFile } from './auth.js';
 import { pidAlive, displayPlan } from './display.js';
-import { cathookLibraryCandidates, resolveCathookLibrary, lineBufferLibrary, LINE_BUFFER_CANDIDATES } from './game.js';
+import { cathookLibraryCandidates, checkGameLibraries, resolveCathookLibrary, lineBufferLibrary, LINE_BUFFER_CANDIDATES } from './game.js';
 import { tf2InstallReady, LEGACY_IPC_SEGMENT, STEAM_SDK64_SOURCES } from './home.js';
 import { findExecutable, resolveUplink } from './network.js';
 import { botName } from './paths.js';
 import { checkHelperFile } from './rootctl.js';
-import { steamRootReady } from './steam.js';
+import { steamRootReady, steamRuntimeScript, vguiVersionProblem } from './steam.js';
 
 export const STEAMAPPS_TARGET = '/opt/steamapps';
 
@@ -124,6 +124,22 @@ function accountsCheck(config, botId) {
     if (stat.mode & 0o077)
         return ['warn', `${file} has an account for ${name} but is mode ${mode}, readable by other users; run chmod 600 ${file}`];
     return ['ok', `${file} (mode ${mode}) has an account for ${name}`];
+}
+
+async function librariesCheck(config, host) {
+    if (!config.game.check_libraries)
+        return ['ok', 'game.check_libraries is off'];
+    const tf2 = config.game.tf2_path;
+    const source = config.steam.steamapps_source;
+    const dir = tf2InstallReady(tf2) ? tf2 : (tf2.startsWith(`${host.steamappsTarget}/`) ? path.join(source, path.relative(host.steamappsTarget, tf2)) : null);
+    if (!dir || !tf2InstallReady(dir))
+        return ['warn', 'not checked: no TF2 to check (see tf2)'];
+    const result = await (host.checkLibraries ?? checkGameLibraries)(config, { dir, runtimeScript: steamRuntimeScript(config.steam.shared_root) });
+    if (result.skipped)
+        return ['ok', `not checked: ${result.skipped}`];
+    if (result.ok)
+        return ['ok', `ldd finds every library of ${result.files.map((file) => path.basename(file)).join(' and ')}`];
+    return ['fail', result.missing ? `ldd finds no ${result.missing.join(', ')} for TF2; install them (each bot start refuses until then)` : result.error];
 }
 
 function tf2Check(config, host) {
@@ -247,8 +263,10 @@ export async function runPreflight(config, { botId = 1, mode = 'real', host = {}
         add('steam_seed', ['fail', `${config.steam.shared_root} lacks steam.sh, ubuntu12_32/steam or ubuntu12_32/steam-runtime/run.sh`]);
     else
         add('steam_seed', sdk64 ? ['ok', `${config.steam.shared_root} is a ready Steam install with a 64-bit steamclient.so`] : ['fail', `${config.steam.shared_root} has no linux64/steamclient.so or ubuntu12_64/steamclient.so, which TF2 loads from ~/.steam/sdk64`]);
+    add('steam_vgui', config.steam.vgui ? (vguiVersionProblem(config, [config.steam.shared_root]) ? ['warn', vguiVersionProblem(config, [config.steam.shared_root])] : ['ok', `the shared Steam is build ${config.steam.vgui_target_version}, the VGUI client`]) : ['ok', 'steam.vgui is off']);
     const tf2 = tf2Check(config, system);
     add('tf2', tf2.result);
+    add('tf2_libraries', await librariesCheck(config, system));
     const library = resolveCathookLibrary(config);
     add('cathook', library ? ['ok', library] : ['fail', `none of ${cathookLibraryCandidates(config).join(', ')} exists`]);
     const lineBuffer = lineBufferLibrary(config);

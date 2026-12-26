@@ -267,3 +267,56 @@ test('catpanel bots N saves the bot slot count to the config file while the pane
     assert.equal(w.run('', 'restart', '1-x').code, 2);
     fs.rmSync(w.dir, { recursive: true, force: true });
 });
+
+test('catpanel settings lists what the panel can change while it runs and saves one to the config file while it is not running', () => {
+    const w = setupWorld();
+    fs.writeFileSync(w.configFile, JSON.stringify({ paths: { state_dir: path.join(w.dir, 'state') } }));
+    const listed = w.run('', 'settings');
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.match(listed.stdout, /^ipc\.restart_unresponsive = true {4}Auto-restart unresponsive bots; applies: now$/m);
+    assert.match(listed.stdout, /read from the config file/);
+    const set = w.run('', 'settings', 'steam.login_timeout_seconds', '90');
+    assert.equal(set.code, 0, set.stderr);
+    assert.match(set.stdout, /steam\.login_timeout_seconds = 90, saved to /);
+    assert.equal(w.run('', 'settings', 'ipc.restart_unresponsive', 'off').code, 0);
+    const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
+    assert.equal(written.steam.login_timeout_seconds, 90);
+    assert.equal(written.ipc.restart_unresponsive, false);
+    assert.equal(w.run('', 'settings', 'web.port', '1').code, 2);
+    assert.equal(w.run('', 'settings', 'scheduler.max_starting', '0').code, 2);
+    fs.rmSync(w.dir, { recursive: true, force: true });
+});
+
+test('catpanel reload --dry-run restarts the daemon and keeps the running bot with the same pids', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-cli-'));
+    const running = async () => {
+        const deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+            const status = catpanel('status', '--dry-run', '--state-dir', dir, '--json');
+            const bot = status.code === 0 ? JSON.parse(status.stdout).bots.find((entry) => entry.state === 'running') : null;
+            if (bot)
+                return bot;
+            await sleep(250);
+        }
+        throw new Error('no running bot');
+    };
+    try {
+        assert.equal(catpanel('start', '--dry-run', '--state-dir', dir).code, 0);
+        const before = await running();
+        const reloaded = catpanel('reload', '--dry-run', '--state-dir', dir);
+        assert.equal(reloaded.code, 0, reloaded.stderr);
+        assert.match(reloaded.stdout, /catpanel stopped \(pid \d+\); left running: b1; catpanel start adopts them/);
+        assert.match(reloaded.stdout, /catpanel started: pid \d+/);
+        const after = await running();
+        assert.deepEqual(after.pids, before.pids);
+        assert.equal(after.adopted, true);
+        assert.equal(after.attempt, before.attempt);
+        assert.equal(catpanel('stop', '--dry-run', '--state-dir', dir).code, 0);
+        for (const pid of Object.values(before.pids)) {
+            assert.throws(() => process.kill(pid, 0), /ESRCH/, `pid ${pid} is gone after stop`);
+        }
+    } finally {
+        catpanel('stop', '--dry-run', '--state-dir', dir);
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

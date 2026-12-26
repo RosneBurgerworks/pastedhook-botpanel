@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { bashDoubleQuoteEscape, shellWord, splitOptions } from './shell.js';
@@ -205,4 +206,52 @@ export function stagePreload({ source, home, random = crypto.randomBytes }) {
     fs.copyFileSync(source, target);
     fs.chmodSync(target, 0o755);
     return { path: target, swept };
+}
+
+export const LIBRARY_CHECK_FILES = Object.freeze(['bin/linux64/engine.so']);
+
+function execText(file, args, { cwd, env, timeoutMs }) {
+    return new Promise((resolve, reject) => {
+        execFile(file, args, { cwd, env, timeout: timeoutMs, maxBuffer: 4 << 20, encoding: 'utf8' }, (error, stdout, stderr) => {
+            if (error) {
+                error.stdout = stdout;
+                error.stderr = stderr;
+                reject(error);
+            } else {
+                resolve({ stdout, stderr });
+            }
+        });
+    });
+}
+
+export function missingLibraries(lddOutput) {
+    return [...new Set([...String(lddOutput).matchAll(/^\s*(\S+)\s+=>\s+not found\s*$/gm)].map((match) => match[1]))];
+}
+
+export async function checkGameLibraries(config, { dir = config.game.tf2_path, runtimeScript = null, run = execText, timeoutMs = 20000 } = {}) {
+    const files = [config.game.binary, ...LIBRARY_CHECK_FILES].map((file) => path.resolve(dir, file)).filter((file) => fs.existsSync(file));
+    if (!files.length)
+        return { ok: false, error: `no ${config.game.binary} in ${dir}` };
+    const env = { PATH: process.env.PATH, LANG: 'C' };
+    let runtimePath = '';
+    if (runtimeScript) {
+        try {
+            runtimePath = (await run(runtimeScript, ['printenv', 'LD_LIBRARY_PATH'], { cwd: dir, env, timeoutMs })).stdout.trim();
+        } catch {
+        }
+    }
+    const libraryPath = [runtimePath, ...GAME_LIBRARY_PATH.split(':').map((entry) => path.resolve(dir, entry))].filter(Boolean).join(':');
+    let output;
+    try {
+        output = await run('ldd', files, { cwd: dir, env: { ...env, LD_LIBRARY_PATH: libraryPath }, timeoutMs });
+    } catch (error) {
+        const text = `${error.stdout ?? ''}${error.stderr ?? ''}`;
+        if (error.code === 'ENOENT')
+            return { ok: true, skipped: 'ldd is not installed' };
+        if (!missingLibraries(text).length)
+            return /not a dynamic executable/.test(text) ? { ok: true, skipped: 'not a dynamic executable' } : { ok: false, error: `ldd failed: ${(text.trim() || error.message).split('\n')[0]}` };
+        output = { stdout: text };
+    }
+    const missing = missingLibraries(output.stdout);
+    return missing.length ? { ok: false, missing, files } : { ok: true, files };
 }

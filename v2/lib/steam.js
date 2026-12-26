@@ -23,10 +23,15 @@ export const STEAM_PATTERNS = Object.freeze({
         /login error\s*:?\s*5\b/i,
         /login error\s*:?\s*e5\b/i
     ],
-    startupFatal: [
+    resetFatal: [
         'Error: Couldn\'t set up the Steam Runtime.',
+        'Error: You are missing the following 32-bit libraries, and Steam may not run:',
+        /Failed to load .*\.so: cannot open shared object file/
+    ],
+    startupFatal: [
         'LD_LIBRARY_PATH: unbound variable'
     ],
+    updateDownload: [' Downloading update ('],
     xClientCap: [/Maximum number of clients reached/i]
 });
 
@@ -42,10 +47,16 @@ export function classifySteamLine(line) {
         return { kind: 'account_disabled' };
     if (STEAM_PATTERNS.invalidPassword.some((pattern) => matches(pattern, text)))
         return { kind: 'auth_invalid' };
+    for (const pattern of STEAM_PATTERNS.resetFatal) {
+        if (matches(pattern, text))
+            return { kind: 'steam_fatal', reason: String(pattern), reset: true };
+    }
     for (const pattern of STEAM_PATTERNS.startupFatal) {
         if (matches(pattern, text))
             return { kind: 'steam_fatal', reason: pattern };
     }
+    if (STEAM_PATTERNS.updateDownload.some((pattern) => matches(pattern, text)))
+        return { kind: 'steam_update_download' };
     if (STEAM_PATTERNS.xClientCap.some((pattern) => matches(pattern, text)))
         return { kind: 'x_client_cap' };
     for (const pattern of STEAM_PATTERNS.logonOk) {
@@ -58,8 +69,8 @@ export function classifySteamLine(line) {
     return null;
 }
 
-export function createSteamProgress() {
-    const seen = { logonOk: false, initialized: false, steamid32: null, reported: false };
+export function createSteamProgress({ ready = false } = {}) {
+    const seen = { logonOk: ready, initialized: ready, steamid32: null, reported: ready };
     return {
         seen,
         observe(line) {
@@ -159,4 +170,131 @@ export function steamRuntimeScript(steamRoot, exists = fs.existsSync) {
             return full;
     }
     return null;
+}
+
+export const WEBHELPER_CACHE_DIRS = Object.freeze(['config/htmlcache', 'config/cefdata', 'config/overlayhtmlcache', 'appcache/httpcache', 'appcache/cefdata']);
+
+function realInside(file, roots) {
+    let real;
+    try {
+        real = fs.realpathSync(file);
+    } catch {
+        return null;
+    }
+    for (const root of roots) {
+        let base;
+        try {
+            base = fs.realpathSync(root);
+        } catch {
+            continue;
+        }
+        if (real === base || real.startsWith(base + path.sep))
+            return real;
+    }
+    return null;
+}
+
+export function clearSteamLogs(steamRoot, roots) {
+    const logs = path.join(steamRoot, 'logs');
+    const removed = [];
+    const dir = realInside(logs, roots);
+    if (!dir)
+        return { removed, skipped: fs.existsSync(logs) ? `${logs} is outside the bot's own directories` : null };
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if ((entry.isFile() || entry.isSymbolicLink()) && /\.(?:txt|log)$/.test(entry.name)) {
+            fs.rmSync(path.join(dir, entry.name), { force: true });
+            removed.push(`logs/${entry.name}`);
+        }
+    }
+    const errorLog = path.join(steamRoot, 'error.log');
+    if (fs.lstatSync(errorLog, { throwIfNoEntry: false })?.isFile() && realInside(errorLog, roots)) {
+        fs.rmSync(errorLog, { force: true });
+        removed.push('error.log');
+    }
+    return { removed, skipped: null };
+}
+
+export function clearWebhelperCaches(steamRoot, roots) {
+    const removed = [];
+    for (const relative of WEBHELPER_CACHE_DIRS) {
+        const target = path.join(steamRoot, relative);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat)
+            continue;
+        if (stat.isSymbolicLink()) {
+            if (realInside(path.dirname(target), roots)) {
+                fs.unlinkSync(target);
+                removed.push(relative);
+            }
+            continue;
+        }
+        const real = realInside(target, roots);
+        if (real) {
+            fs.rmSync(real, { recursive: true, force: true });
+            removed.push(relative);
+        }
+    }
+    return removed;
+}
+
+export function steamInstalledVersion(packageDirs) {
+    for (const dir of packageDirs) {
+        let names;
+        try {
+            names = fs.readdirSync(dir).filter((name) => name.startsWith('steam_client_ubuntu12')).sort();
+        } catch {
+            continue;
+        }
+        for (const name of names) {
+            try {
+                const match = fs.readFileSync(path.join(dir, name), 'utf8').match(/"version"\s+"([^"]+)"/);
+                if (match)
+                    return { version: match[1], file: path.join(dir, name) };
+            } catch {
+            }
+        }
+    }
+    return null;
+}
+
+export function vguiVersionProblem(config, steamRoots) {
+    if (!config.steam.vgui)
+        return null;
+    const found = steamInstalledVersion(steamRoots.map((root) => path.join(root, 'package')));
+    if (found?.version === config.steam.vgui_target_version)
+        return null;
+    return `Steam starts with -vgui, but the installed Steam client is build ${found ? `${found.version} (${found.file})` : 'unknown (no package/steam_client_ubuntu12* manifest)'}; the VGUI client is build ${config.steam.vgui_target_version}. Put the VGUI build back in the shared Steam (the old scripts/downgrade_steam_vgui.sh --force) before starting bots.`;
+}
+
+export function processTree(table, rootPid) {
+    const children = new Map();
+    for (const info of table.values()) {
+        if (!children.has(info.ppid))
+            children.set(info.ppid, []);
+        children.get(info.ppid).push(info.pid);
+    }
+    const tree = [];
+    const seen = new Set();
+    const stack = [rootPid];
+    while (stack.length) {
+        const pid = stack.pop();
+        if (seen.has(pid))
+            continue;
+        seen.add(pid);
+        tree.push(pid);
+        stack.push(...(children.get(pid) ?? []));
+    }
+    return tree;
+}
+
+export function webhelperExtras(table, steamRootPid, { comm, keep = new Set() }) {
+    const helpers = processTree(table, steamRootPid).filter((pid) => comm(pid) === 'steamwebhelper').map((pid) => table.get(pid)).filter(Boolean);
+    if (!helpers.length)
+        return { main: null, extras: [] };
+    const helperPids = new Set(helpers.map((info) => info.pid));
+    const roots = helpers.filter((info) => !helperPids.has(info.ppid));
+    const main = (roots.length ? roots : helpers).sort((a, b) => a.starttime - b.starttime || a.pid - b.pid)[0].pid;
+    const extras = new Set([...processTree(table, main).slice(1), ...helperPids]);
+    extras.delete(main);
+    return { main, extras: [...extras].filter((pid) => !keep.has(pid)).reverse() };
 }

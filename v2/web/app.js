@@ -1,5 +1,5 @@
 import * as api from './api.js';
-import { CONFIRM_EXEC_ALL, CONFIRM_RESTART_ALL, CONFIRM_STOP_ALL, botRows, confirmed, logLine, parseBotSelection, selectionText, summaryText } from './view.js';
+import { CONFIRM_EXEC_ALL, CONFIRM_RESTART_ALL, CONFIRM_STOP_ALL, botRows, changedSettings, confirmed, logLine, parseBotSelection, selectionText, settingInputValue, settingText, summaryText } from './view.js';
 
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -7,6 +7,7 @@ let events = null;
 let pollTimer = null;
 let logTimer = null;
 let selected = null;
+let settings = null;
 
 function el(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -225,6 +226,25 @@ function startUpdates() {
     logTimer = setInterval(refreshLog, 3000);
 }
 
+function renderSettings(list) {
+    settings = list;
+    $('settings-body').replaceChildren(...list.map((setting) => {
+        const id = `setting-${setting.key.replaceAll('.', '-')}`;
+        const input = setting.type === 'boolean'
+            ? el('input', { id, type: 'checkbox', 'data-key': setting.key, checked: setting.value === true })
+            : el('input', { id, 'data-key': setting.key, value: settingText(setting), size: setting.type === 'integer[]' ? 12 : 6, inputmode: setting.type === 'integer' ? 'numeric' : null, autocomplete: 'off' });
+        return el('div', { class: 'setting', title: setting.doc }, el('label', { for: id, text: setting.label }), input, el('span', { class: 'muted', text: `applies: ${setting.applies}` }));
+    }));
+}
+
+async function loadSettings() {
+    const result = await guarded(() => api.getSettings());
+    if (!result)
+        return;
+    renderSettings(result.settings);
+    $('settings-saved').textContent = result.saved_to ? `Saved to ${result.saved_to}` : 'Not saved to a file (no config file, or a dry run)';
+}
+
 function showLogin(message = '') {
     stopUpdates();
     state = null;
@@ -331,6 +351,36 @@ function wire() {
         }
     });
     $('detail-close').addEventListener('click', closeDetail);
+    $('settings').addEventListener('toggle', () => {
+        if ($('settings').open)
+            loadSettings();
+    });
+    $('settings-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!settings)
+            return;
+        const values = {};
+        for (const setting of settings) {
+            const input = document.getElementById(`setting-${setting.key.replaceAll('.', '-')}`);
+            const parsed = settingInputValue(setting, setting.type === 'boolean' ? input.checked : input.value);
+            if (parsed.error) {
+                say(parsed.error, 'error');
+                input.focus();
+                return;
+            }
+            values[setting.key] = parsed.value;
+        }
+        const changed = changedSettings(settings, values);
+        if (!Object.keys(changed).length) {
+            say('No setting changed.');
+            return;
+        }
+        const result = await guarded(() => api.saveSettings(changed));
+        if (result) {
+            renderSettings(result.settings);
+            say(`changed ${result.changed.join(', ') || 'nothing'}${result.saved_to ? `, saved to ${result.saved_to}` : ' (not saved to a file)'}`);
+        }
+    });
 }
 
 async function init() {

@@ -13,14 +13,14 @@ function deepFreeze(value) {
     return value;
 }
 
-function run(events, start = initialState(1)) {
+function run(events, start = initialState(1), using = policy) {
     let state = start;
     const log = [];
     let at = 1000;
     for (const event of events) {
         at += event.after ?? 10;
         const { after, ...rest } = event;
-        const result = step(deepFreeze(state), { at, attempt: rest.attempt ?? state.attempt, ...rest }, policy);
+        const result = step(deepFreeze(state), { at, attempt: rest.attempt ?? state.attempt, ...rest }, using);
         log.push({ event: rest.type + (rest.name ? `:${rest.name}` : ''), state: result.state.name, effects: result.effects });
         state = result.state;
     }
@@ -49,7 +49,7 @@ test('happy path walks idle -> queued -> preparing -> display -> steam_starting 
     assert.deepEqual(effectTypes(log[0]), ['clear_timers', 'request_slot']);
     assert.deepEqual(effectTypes(log[1]), ['prepare']);
     assert.deepEqual(effectTypes(log[2]), ['acquire_display']);
-    assert.deepEqual(effectTypes(log[3]), ['spawn_steam', 'set_timer:steam_startup']);
+    assert.deepEqual(effectTypes(log[3]), ['spawn_steam', 'set_timer:steam_startup', 'set_timer:steam_login']);
     assert.equal(log[3].effects[1].ms, 900000);
     assert.deepEqual(effectTypes(log[5]), ['clear_timers', 'set_timer:game_delay']);
     assert.equal(log[5].effects[1].ms, 8000);
@@ -258,4 +258,64 @@ test('ipc_lost restarts a running bot as a counted failure and is ignored in any
         assert.equal(after.failures.length, before.failures.length);
     }
     assert.equal(run([{ type: 'ipc_lost', reason: 'x' }]).state.name, 'idle');
+});
+
+test('steam.login_timeout_seconds fails a Steam that has not logged in, and a Steam update download starts the count again', () => {
+    const { state, log } = run([...toRunning.slice(0, 5), { type: 'steam_update_download' }, { type: 'timer', name: 'steam_login' }]);
+    assert.deepEqual(effectTypes(log[5]), ['set_timer:steam_login']);
+    assert.equal(log[5].effects[0].ms, 60000);
+    assert.equal(state.name, 'stopping');
+    assert.match(state.reason, /Steam not logged in within 60s/);
+    const off = policyFromConfig(validateConfig({ steam: { login_timeout_seconds: 0 } }));
+    const quiet = run([...toRunning.slice(0, 5), { type: 'steam_update_download' }], initialState(1), off);
+    assert.deepEqual(effectTypes(quiet.log[3]), ['spawn_steam', 'set_timer:steam_startup']);
+    assert.deepEqual(quiet.log[5].effects, []);
+    assert.equal(run([...toRunning.slice(0, 6), { type: 'timer', name: 'steam_login' }]).state.name, 'steam_ready', 'the timer is ignored once Steam is ready');
+});
+
+test('steam.login_ui_timeout_seconds asks the runner to look for steamui_login.txt, and a missing login UI is a failure', () => {
+    const ui = policyFromConfig(validateConfig({ steam: { login_ui_timeout_seconds: 45 } }));
+    const { state, log } = run([...toRunning.slice(0, 5), { type: 'timer', name: 'steam_login_ui' }, { type: 'steam_login_ui_missing' }], initialState(1), ui);
+    assert.deepEqual(effectTypes(log[3]), ['spawn_steam', 'set_timer:steam_startup', 'set_timer:steam_login', 'set_timer:steam_login_ui']);
+    assert.deepEqual(effectTypes(log[5]), ['check_login_ui']);
+    assert.equal(state.name, 'stopping');
+    assert.match(state.reason, /login UI did not appear within 45s/);
+});
+
+test('steam.webhelper.cleanup sets a timer when a bot reaches running and asks for the cleanup only while it runs', () => {
+    const cleanup = policyFromConfig(validateConfig({ steam: { webhelper: { cleanup: true, cleanup_seconds: 12 } } }));
+    const { log, state } = run([...toRunning, { type: 'timer', name: 'webhelper_cleanup' }], initialState(1), cleanup);
+    assert.deepEqual(effectTypes(log[8]), ['clear_timers', 'set_timer:stable', 'set_timer:webhelper_cleanup']);
+    assert.equal(log[8].effects[2].ms, 12000);
+    assert.deepEqual(effectTypes(log[9]), ['webhelper_cleanup']);
+    assert.equal(state.name, 'running');
+    assert.deepEqual(effectTypes(run(toRunning).log[8]), ['clear_timers', 'set_timer:stable'], 'off by default');
+});
+
+test('adopt resumes a running bot with its attempt, failures and start time, or stops what is left and starts it again', () => {
+    const restore = { name: 'running', since: 500, attempt: 7, failures: [900], steamid32: 42, display: ':101' };
+    const resumed = run([{ type: 'adopt', restore, processes: { steam: true, game: true }, resume: true, reason: 'adopted' }]);
+    assert.equal(resumed.state.name, 'running');
+    assert.equal(resumed.state.attempt, 7);
+    assert.equal(resumed.state.since, 500);
+    assert.deepEqual(resumed.state.failures, [900]);
+    assert.deepEqual(resumed.state.processes, { steam: true, game: true });
+    assert.equal(resumed.state.display, ':101');
+    assert.deepEqual(effectTypes(resumed.log[0]), ['clear_timers', 'set_timer:stable']);
+    const crashed = run([{ type: 'adopt', restore, processes: { steam: true, game: true }, resume: true }, { type: 'game_exited', code: null, signal: null, attempt: 7 }]);
+    assert.equal(crashed.state.name, 'stopping', 'an adopted TF2 that exits is a failure like any other');
+
+    const leftover = run([
+        { type: 'adopt', restore: { ...restore, name: 'steam_starting' }, processes: { steam: true, game: false }, resume: false, wanted: true, reason: 'panel restarted' },
+        { type: 'steam_exited', code: null, signal: null, attempt: 7 }
+    ]);
+    assert.deepEqual(effectTypes(leftover.log[0]), ['clear_timers', 'kill:steam:SIGTERM', 'set_timer:kill']);
+    assert.equal(leftover.state.name, 'queued');
+    assert.equal(leftover.state.attempt, 8);
+
+    const gone = run([{ type: 'adopt', restore: { ...restore, name: 'backoff' }, processes: { steam: false, game: false }, resume: false, wanted: false }]);
+    assert.equal(gone.state.name, 'idle');
+    assert.deepEqual(effectTypes(gone.log[0]), ['clear_timers', 'release']);
+
+    assert.equal(run([{ type: 'start' }, { type: 'adopt', restore, processes: { steam: true, game: true }, resume: true }]).state.name, 'queued', 'only an idle bot adopts');
 });

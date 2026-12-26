@@ -18,12 +18,13 @@ export function lineSplitter(onLine) {
     };
 }
 
-export function tailFiles(files, onLine, { intervalMs = 500, fromStart = false } = {}) {
+export function tailFiles(files, onLine, { intervalMs = 500, fromStart = false, offsets = {}, truncateAbove = 0 } = {}) {
     const state = new Map();
     for (const file of files) {
         let offset = 0;
         try {
-            offset = fromStart ? 0 : fs.statSync(file).size;
+            const size = fs.statSync(file).size;
+            offset = Number.isSafeInteger(offsets[file]) && offsets[file] >= 0 && offsets[file] <= size ? offsets[file] : (fromStart ? 0 : size);
         } catch {
         }
         state.set(file, { offset, splitter: lineSplitter((line) => onLine(line, file)) });
@@ -40,12 +41,16 @@ export function tailFiles(files, onLine, { intervalMs = 500, fromStart = false }
                 entry.offset = 0;
             if (size === entry.offset)
                 continue;
-            const fd = fs.openSync(file, 'r');
+            const fd = fs.openSync(file, truncateAbove ? 'r+' : 'r');
             try {
                 const buffer = Buffer.alloc(Math.min(size - entry.offset, 1 << 20));
                 const read = fs.readSync(fd, buffer, 0, buffer.length, entry.offset);
                 entry.offset += read;
                 entry.splitter.push(buffer.subarray(0, read));
+                if (truncateAbove && entry.offset >= truncateAbove && entry.offset === size) {
+                    fs.ftruncateSync(fd, 0);
+                    entry.offset = 0;
+                }
             } finally {
                 fs.closeSync(fd);
             }
@@ -55,6 +60,9 @@ export function tailFiles(files, onLine, { intervalMs = 500, fromStart = false }
     timer.unref();
     return {
         poll,
+        offsets() {
+            return Object.fromEntries([...state].map(([file, entry]) => [file, entry.offset]));
+        },
         stop() {
             clearInterval(timer);
             poll();
