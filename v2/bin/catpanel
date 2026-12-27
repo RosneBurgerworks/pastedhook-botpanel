@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -11,7 +13,7 @@ import { createDryRunEnvironment, runDryRun } from '../lib/dryrun.js';
 import { pidAlive } from '../lib/display.js';
 import { formatRecord } from '../lib/log.js';
 import { VERSION } from '../lib/version.js';
-import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
+import { PASSWORD_MIN_CHARS, SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
 import { legacyQueryResult } from '../lib/ipc.js';
 import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
 import { DEFAULT_IPCD, REPO_ROOT, ROOT_CONF, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, copySteamSeed, ensureIpcd, hostSteamRoot, networkMode, parseBots, parsePort, rootConfBody, rootConfEntries, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
@@ -21,7 +23,7 @@ import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
 import { botName, expandHome } from '../lib/paths.js';
-import { findExecutable } from '../lib/network.js';
+import { findExecutable, interfaceUp, listInterfaces, vpnCandidates } from '../lib/network.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection } from '../web/view.js';
 import { getPath, updateConfigFile } from '../lib/config.js';
 import { applySettings, coerceSetting, describeSettings, isRuntimeSetting, RUNTIME_SETTINGS } from '../lib/settings.js';
@@ -48,11 +50,12 @@ commands:
   go [bots]             the one command: the first time it runs setup, then starts the panel when it is not running
                         and starts the bots (the ones given, else bots.autostart, else every bot slot), and prints the
                         web page's address. catpanel with no command, on a terminal, opens a menu of the usual steps
-  setup                 once, for real runs: asks a few questions, writes the config, makes the accounts file
-                        private, checks the system packages, kernel settings and firejail.config and offers the sudo
-                        commands that fix them, builds catpanel-ipcd, sets the browser password, installs the root
-                        helper and its sudoers rule (sudo asks for your password), links ~/.local/bin/catpanel, then
-                        runs preflight
+  setup                 gets this machine ready for real runs and asks only what it cannot find out: the accounts
+                        file when it is not where setup looks, the network when no VPN is up, how many bots, and a
+                        web page password (Enter makes one). It shows everything that needs root and runs it in one
+                        sudo batch (packages, sysctls, firejail.config, the root helper, the shared Steam folder),
+                        builds catpanel-ipcd and cathook when missing, copies the shared Steam, runs preflight, and
+                        offers to start the bots. Run it again any time: it only does what is still missing
                         (--yes takes the defaults; --accounts FILE, --network vpn|no-vpn|host, --port N, --bots 1,2,
                         --password-stdin, --no-root)
   update                pull this repo and cathook (fast-forward only), build cathook (textmode, IPC) and install it
@@ -548,60 +551,6 @@ function parseNetwork(value) {
     return value;
 }
 
-async function setupAccounts(file, interactive) {
-    let stat;
-    try {
-        stat = fs.statSync(file);
-    } catch {
-        console.log(`accounts: ${file} does not exist yet; put one login:password per line in it (bot N uses line N)`);
-        return;
-    }
-    const count = readAccounts(file).length;
-    const mode = (stat.mode & 0o777).toString(8);
-    if (!(stat.mode & 0o077)) {
-        console.log(`accounts: ${file}, ${count} account(s), mode ${mode}`);
-        return;
-    }
-    if (await confirm(`accounts: ${file} is mode ${mode}, so other users can read it. Make it private (chmod 600)?`, interactive)) {
-        fs.chmodSync(file, 0o600);
-        console.log(`accounts: ${file} is now mode 600 (${count} account(s))`);
-    } else {
-        console.log(`accounts: ${file} left at mode ${mode}`);
-    }
-}
-
-async function setupPassword(config, options, interactive) {
-    const file = config.web.auth_file;
-    if (!options['password-stdin'] && readAuthFile(file).password) {
-        console.log('browser password: already set (catpanel auth set-password changes it)');
-        return;
-    }
-    let password;
-    if (options['password-stdin']) {
-        password = await readFirstStdinLine();
-        const problem = passwordProblem(password);
-        if (problem)
-            throw new UsageError(`${problem}; the browser password was not set`);
-    } else if (interactive) {
-        while (true) {
-            password = await readSecret('Browser password for the panel: ');
-            const problem = passwordProblem(password);
-            if (problem) {
-                console.error(`  ${problem}`);
-                continue;
-            }
-            if (password === await readSecret('Repeat it: '))
-                break;
-            console.error('  the two passwords differ');
-        }
-    } else {
-        console.log('browser password: not set; run catpanel auth set-password');
-        return;
-    }
-    await setPassword(file, password);
-    console.log(`browser password: set in ${file}`);
-}
-
 async function setupRoot(config, options, interactive) {
     const needs = rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path));
     const helperPath = config.root_helper.path;
@@ -654,25 +603,6 @@ async function setupRoot(config, options, interactive) {
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
-}
-
-async function setupLink(interactive) {
-    const plan = commandLink({ target: SELF });
-    if (plan.state === 'done')
-        return 'catpanel';
-    if (plan.state === 'not_on_path') {
-        console.log(`command: ${plan.dir} is not on PATH, so keep typing ${SELF}`);
-        return SELF;
-    }
-    if (plan.state === 'taken') {
-        console.log(`command: ${plan.link} is something else; left alone`);
-        return SELF;
-    }
-    if (!await confirm(`Add a catpanel command (${plan.link} -> ${SELF})?`, interactive))
-        return SELF;
-    fs.symlinkSync(SELF, plan.link);
-    console.log(`command: ${plan.link} -> ${SELF}; from now on just type catpanel`);
-    return 'catpanel';
 }
 
 async function updateCathook(config, options, plan) {
@@ -832,49 +762,102 @@ async function commandSetup(options) {
     const file = options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH;
     const fileConfig = readConfigFile(file);
     const current = validateConfig(fileConfig, { source: file });
-    console.log(`catpanel setup (${file})`);
-    const accountsFile = await setupAnswer(options.accounts, interactive, 'Accounts file, one login:password per line', accountsDefault(fileConfig), (value) => path.resolve(expandHome(String(value))));
-    if (interactive && options.network === undefined) {
-        console.error('Network for the bots:');
-        for (const [name, mode] of Object.entries(NETWORK_MODES))
-            console.error(`  ${name.padEnd(7)} ${mode.label}`);
+    console.log(`catpanel setup (${file})\n\nSettings`);
+    let accountsFile = options.accounts !== undefined ? path.resolve(expandHome(String(options.accounts))) : accountsDefault(fileConfig);
+    if (options.accounts === undefined && interactive && !fs.existsSync(accountsFile))
+        accountsFile = await setupAnswer(undefined, interactive, 'Where is your accounts file (one login:password per line)?', accountsFile, (value) => path.resolve(expandHome(String(value))));
+    if (!fs.existsSync(accountsFile)) {
+        fs.mkdirSync(path.dirname(accountsFile), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(accountsFile, '# one Steam account per line, login:password; bot N uses line N\n', { mode: 0o600 });
     }
-    const network = await setupAnswer(options.network, interactive, 'Network', networkMode(current.network) ?? 'vpn', parseNetwork);
-    const port = await setupAnswer(options.port, interactive, 'Web port', fileConfig.web?.port ?? SETUP_PORT, parsePort);
-    const bots = await setupAnswer(options.bots, interactive, 'Bots that catpanel start starts (none, 1, 1-32 or 1,4,7)', (fileConfig.bots?.autostart ?? [1]).join(',') || 'none', parseBots);
-    const next = setupConfig(fileConfig, { accountsFile, network, port, bots });
+    if (fs.statSync(accountsFile).mode & 0o077)
+        fs.chmodSync(accountsFile, 0o600);
+    const accounts = accountLines(accountsFile) ?? 0;
+    row('accounts', `${accountsFile}: ${accounts ? `${accounts} account(s)` : 'no accounts yet; put one login:password per line in it'}, private (mode 600)`);
+    let network = options.network !== undefined ? await setupAnswer(String(options.network), false, '', '', parseNetwork) : (fileConfig.network ? networkMode(current.network) : null);
+    let vpnNote = '';
+    if (!network) {
+        const vpn = upVpn();
+        if (vpn) {
+            network = 'vpn';
+            vpnNote = ` (${vpn} is up)`;
+        } else if (!interactive) {
+            network = networkMode(current.network) ?? 'vpn';
+        } else {
+            network = await askYesNo('No VPN is connected. Run the bots through this machine\'s own internet connection, so Steam and game servers see its IP address?', false, interactive) ? 'no-vpn' : 'vpn';
+        }
+    }
+    row('network', `${network}${vpnNote}: ${NETWORK_MODES[network].label}`);
+    const daemon = daemonInfo(current);
+    const port = options.port !== undefined ? setupAnswer(options.port, false, '', '', parsePort) : (fileConfig.web?.port ?? (daemon.pid ? current.web.port : await freePort(SETUP_PORT)));
+    const bots = options.bots !== undefined ? await setupAnswer(options.bots, false, '', '', parseBots) : (fileConfig.bots?.autostart ?? []);
+    let count = Math.max(Number(fileConfig.bots?.count ?? 0), ...bots, 0);
+    if (!count && accounts) {
+        count = interactive ? await setupAnswer(undefined, interactive, `How many bots do you want? (${accounts} account${accounts === 1 ? '' : 's'} in the file)`, String(accounts), parseCount) : accounts;
+    }
+    const next = setupConfig(fileConfig, { accountsFile, network, port: await port, bots, count });
     const config = validateConfig(next, { source: file });
     const changes = configChanges(fileConfig, next);
-    if (changes.length) {
+    if (changes.length)
         writeConfigFile(file, next);
-        console.log(`config: wrote ${file}`);
-        for (const change of changes)
-            console.log(`  ${change}`);
-    } else {
-        console.log(`config: ${file} already has these settings`);
-    }
-    if (network === 'no-vpn')
-        console.log('  note: without a VPN, Steam and the game servers see this host\'s own IP address');
-    await setupAccounts(config.paths.accounts_file, interactive);
-    const systemDone = await setupSystem(config, options, interactive);
-    if (!ensureIpcd(config))
-        return EXIT.error;
-    await setupPassword(config, options, interactive);
-    const rootDone = await setupRoot(config, options, interactive);
-    const pathsDone = await setupRootConf(config, options, interactive);
-    const seedDone = await setupSeed(config, options, interactive);
-    const cathookDone = await setupCathook(config, options, interactive);
-    setupHidepid();
-    const command = await setupLink(interactive);
+    row('bots', `${count === 1 ? '1 bot slot, b1' : `${count} bot slots, b1 to b${count}`}${bots.length ? `; the panel starts ${bots.map((id) => `b${id}`).join(' ')} by itself` : '; catpanel go starts every slot'}`);
+    row('web page', `http://${config.web.bind}:${config.web.port}, password ${await askPassword(config, options, interactive)}`);
+    const changed = changes.filter((change) => !change.includes(': (default) -> '));
+    row('config', changes.length ? `wrote ${file}${changed.length ? ` (${changed.join('; ')})` : ''}` : `${file} already has these settings`);
+
+    console.log('\nThis machine');
+    const batch = new RootBatch(config.root_helper.sudo);
     let ready = true;
-    for (const [index, botId] of (bots.length ? bots : [1]).entries()) {
+    try {
+        if (planSystem(config, batch))
+            ready = false;
+        planRootHelper(config, batch);
+        planRootConf(config, batch);
+        const seed = planSeed(config, batch);
+        ready = await batch.run(options, interactive) && ready;
+        batch.close();
+        ready = copySeed(config, seed) && ready;
+
+        console.log('\nBuild');
+        ready = ensureIpcd(config, { log: (line) => row('IPC server', line.replace(/^IPC server: /, '')) }) && ready;
+        ready = buildCathook(config, batch) && ready;
+        ready = await batch.run(options, interactive) && ready;
+    } finally {
+        batch.close();
+    }
+    const link = linkCommand();
+    row('command', link.line);
+    row('/proc', hidepidLine());
+
+    console.log('\nCheck');
+    const checkBots = bots.length ? bots : [1];
+    for (const [index, botId] of checkBots.entries()) {
         const report = await runPreflight(config, { botId, mode: 'real', host: { repoHelper: REPO_HELPER } });
-        console.log(`\npreflight for ${report.bot}:`);
-        printPreflight(report, { problemsOnly: index > 0 });
+        const problems = report.checks.filter((entry) => entry.status !== 'ok');
+        console.log(`  preflight for ${report.bot}: ${report.ok ? 'passed' : 'FAILED'}${problems.length ? ` (${problems.length} to look at)` : ''}`);
+        if (problems.length || index === 0)
+            printPreflight(report, { problemsOnly: true });
         ready &&= report.ok;
     }
-    console.log(ready ? `\nready: run ${command} start${bots.length ? ` (it starts ${bots.map((id) => `b${id}`).join(', ')})` : ''}` : `\nfix the FAIL lines above, then run ${command} setup again`);
-    return rootDone && systemDone && pathsDone && seedDone && cathookDone ? EXIT.ok : EXIT.error;
+    if (!ready) {
+        console.log(`\nNot ready yet: fix what is marked above, then run ${link.command} setup again (it only does what is still missing).`);
+        return EXIT.error;
+    }
+    if (options.fromGo || !interactive) {
+        console.log(`\nReady: ${link.command} go starts the panel and the bots.`);
+        return EXIT.ok;
+    }
+    if (await askYesNo('\nReady. Start the panel and the bots now?', true, interactive))
+        return commandGo({ ...options, positional: ['go'], fromSetup: true });
+    console.log(`Start them later with ${link.command} go.`);
+    return EXIT.ok;
+}
+
+function parseCount(text) {
+    const value = Number(String(text).trim());
+    if (!Number.isInteger(value) || value < 1 || value > 200)
+        throw new Error(`the number of bots must be 1 to 200, not ${text}`);
+    return value;
 }
 
 async function commandDryRun(options) {
@@ -1095,7 +1078,7 @@ async function commandGo(options) {
         if (!process.stdin.isTTY)
             throw new UsageError('there is no configuration yet; run catpanel setup on a terminal first');
         console.log('catpanel go: there is no configuration yet, so setup runs first\n');
-        const code = await commandSetup({ ...options, positional: ['setup'] });
+        const code = await commandSetup({ ...options, positional: ['setup'], fromGo: true });
         if (code !== EXIT.ok)
             return code;
     }
@@ -1387,138 +1370,155 @@ async function updateNavmeshes(config, options, plan) {
     return true;
 }
 
-async function runRootSteps(what, steps, options, interactive, hint = null) {
-    console.log(`  to ${what}, setup runs through sudo:`);
-    for (const step of steps)
-        console.log(`    ${step.join(' ')}`);
-    if (options['no-root'] || !await confirm('  Run these now? sudo may ask for your password', interactive)) {
-        console.log('  skipped; run them yourself');
+class RootBatch {
+    constructor(sudo) {
+        this.sudo = sudo;
+        this.items = [];
+        this.dir = null;
+    }
+
+    file(name, body) {
+        this.dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-setup-'));
+        const file = path.join(this.dir, name);
+        fs.writeFileSync(file, body, { mode: 0o644 });
+        return file;
+    }
+
+    add(what, steps, hint = null) {
+        this.items.push({ what, steps, hint });
+    }
+
+    async run(options, interactive) {
+        if (!this.items.length)
+            return true;
+        console.log(`  root is needed for ${this.items.length === 1 ? 'one thing' : `${this.items.length} things`}; sudo asks for your password once:`);
+        for (const item of this.items) {
+            console.log(`  - ${item.what}`);
+            for (const step of item.steps)
+                console.log(`      ${step.join(' ')}`);
+        }
+        if (options['no-root'] || !await confirm('  Run them now?', interactive)) {
+            console.log('  skipped; you can run the commands above yourself');
+            return true;
+        }
+        for (const item of this.items) {
+            for (const step of item.steps) {
+                const result = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
+                if (result.status !== 0) {
+                    console.error(`catpanel: ${item.what}: ${step.slice(1, 3).join(' ')} failed (${result.error ? result.error.message : `exit ${result.status}`})${item.hint ? `; ${item.hint}` : ''}; the steps after it did not run`);
+                    return false;
+                }
+            }
+            console.log(`  done: ${item.what}`);
+        }
         return true;
     }
-    for (const step of steps) {
-        const result = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
-        if (result.status !== 0) {
-            console.error(`catpanel: ${step.slice(1, 3).join(' ')} failed (${result.error ? result.error.message : `exit ${result.status}`})${hint ? `; ${hint}` : ''}; the steps after it did not run`);
-            return false;
+
+    close() {
+        if (this.dir)
+            fs.rmSync(this.dir, { recursive: true, force: true });
+        this.dir = null;
+        this.items = [];
+    }
+}
+
+function row(label, text) {
+    console.log(`  ${label.padEnd(10)} ${text}`);
+}
+
+async function askYesNo(question, fallback, interactive) {
+    if (!interactive)
+        return fallback;
+    const answer = (await ask(`${question} [${fallback ? 'Y/n' : 'y/N'}]`)).trim().toLowerCase();
+    return answer === '' ? fallback : ['y', 'yes'].includes(answer);
+}
+
+function upVpn(sysfsDir = '/sys/class/net') {
+    try {
+        return vpnCandidates(listInterfaces(sysfsDir)).find((name) => interfaceUp(name, sysfsDir)) ?? null;
+    } catch {
+        return null;
+    }
+}
+
+function portFree(port) {
+    return new Promise((resolvePromise) => {
+        const server = net.createServer();
+        server.once('error', () => resolvePromise(false));
+        server.listen(port, '127.0.0.1', () => server.close(() => resolvePromise(true)));
+    });
+}
+
+async function freePort(start) {
+    for (let port = start; port < start + 20; ++port) {
+        if (await portFree(port))
+            return port;
+    }
+    return start;
+}
+
+function accountLines(file) {
+    try {
+        return readAccounts(file).length;
+    } catch {
+        return null;
+    }
+}
+
+async function askPassword(config, options, interactive) {
+    const file = config.web.auth_file;
+    if (!options['password-stdin'] && readAuthFile(file).password)
+        return 'already set (catpanel auth set-password changes it)';
+    let password;
+    let made = false;
+    if (options['password-stdin']) {
+        password = await readFirstStdinLine();
+        const problem = passwordProblem(password);
+        if (problem)
+            throw new UsageError(`${problem}; the web page password was not set`);
+    } else if (!interactive) {
+        return 'not set; run catpanel auth set-password';
+    } else {
+        for (;;) {
+            password = await readSecret(`Password for the web page (${PASSWORD_MIN_CHARS} or more characters; Enter makes one for you): `);
+            if (password === '') {
+                password = crypto.randomBytes(12).toString('base64url');
+                made = true;
+                break;
+            }
+            const problem = passwordProblem(password);
+            if (problem) {
+                console.error(`  ${problem}`);
+                continue;
+            }
+            if (password === await readSecret('Repeat it: '))
+                break;
+            console.error('  the two passwords differ');
         }
     }
-    return true;
+    await setPassword(file, password);
+    return made ? `made for you: ${password}  (shown only now; catpanel auth set-password changes it)` : 'set';
 }
 
-async function withTempFile(name, body, work) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-setup-'));
-    try {
-        const file = path.join(dir, name);
-        fs.writeFileSync(file, body, { mode: 0o644 });
-        return await work(file);
-    } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
-}
-
-async function setupSeed(config, options, interactive) {
-    const target = config.steam.shared_root;
-    if (steamRootReady(target)) {
-        const vgui = vguiVersionProblem(config, [target]);
-        console.log(`shared Steam: ${target} is ready${vgui ? `; ${vgui}` : ''}`);
-        return true;
-    }
-    const source = hostSteamRoot();
-    if (!source) {
-        console.log(`shared Steam: ${target} is not a Steam install, and there is no Steam in ~/.steam/steam or ~/.local/share/Steam to copy; install Steam, log in once, then run setup again`);
-        return false;
-    }
-    console.log(`shared Steam: ${target} is missing. Setup copies ${source} there without steamapps, userdata, config, logs and appcache, and links steamapps back to ${source}/steamapps, as bot.js did (about 1 GB).`);
-    if (!await confirm('Copy it now?', interactive)) {
-        console.log('  skipped');
-        return true;
-    }
-    if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
-        const user = os.userInfo();
-        const made = await runRootSteps(`create ${target}, owned by you`, [[config.root_helper.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', target]], options, interactive);
-        if (!made || !fs.existsSync(target))
-            return false;
-    }
-    console.log('  copying...');
-    copySteamSeed(source, target);
-    const vgui = vguiVersionProblem(config, [target]);
-    console.log(`shared Steam: copied ${source} to ${target}${vgui ? `; ${vgui}` : ''}`);
-    return steamRootReady(target);
-}
-
-async function setupRootConf(config, options, interactive) {
-    if (!rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path)).length)
-        return true;
-    const entries = rootConfEntries(config);
-    const body = rootConfBody(entries);
-    let current = null;
-    try {
-        current = fs.readFileSync(ROOT_CONF, 'utf8');
-    } catch {
-    }
-    if (!entries.length && current === null) {
-        console.log('root helper paths: its built-in paths match this configuration');
-        return true;
-    }
-    if (current === body) {
-        console.log(`root helper paths: ${ROOT_CONF} matches this configuration`);
-        return true;
-    }
-    if (!entries.length)
-        return runRootSteps(`remove ${ROOT_CONF}, whose paths differ from this configuration`, [[config.root_helper.sudo, 'rm', '-f', ROOT_CONF]], options, interactive);
-    console.log(`root helper paths: ${entries.map(([key, value]) => `${key}=${value}`).join(', ')} differ from the helper's built-in ones`);
-    return withTempFile('root.conf', body, (file) => runRootSteps(`write ${ROOT_CONF}`, [[config.root_helper.sudo, 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644', file, ROOT_CONF]], options, interactive));
-}
-
-async function setupCathook(config, options, interactive) {
-    const library = resolveCathookLibrary(config);
-    if (library) {
-        console.log(`cathook: ${library}`);
-        return true;
-    }
-    console.log(`cathook: none of ${cathookLibraryCandidates(config).join(', ')} exists; setup builds and installs it as catpanel update does`);
-    if (!await confirm('Build and install cathook now? It takes a few minutes', interactive)) {
-        console.log('  skipped; catpanel update does it later');
-        return true;
-    }
-    return updateCathook(config, { ...options, 'no-pull': true }, false);
-}
-
-function setupHidepid() {
-    let mounts = '';
-    try {
-        mounts = fs.readFileSync('/proc/mounts', 'utf8');
-    } catch {
-    }
-    const value = procHidepid(mounts);
-    if (value && hidepidHides(value)) {
-        console.log(`proc: /proc hides other users' processes (hidepid=${value})`);
-        return;
-    }
-    console.log('proc: every user can see every process, so another local account could read the Steam passwords on the jailed Steam command lines (ps -ef). On a machine only you use, that does not matter. Otherwise: sudo mount -o remount,hidepid=invisible /proc, and add hidepid=invisible to the options of the proc line in /etc/fstab (with gid=<a group> for tools that must see every process).');
-}
-
-async function setupSystem(config, options, interactive) {
-    const sudo = config.root_helper.sudo;
-    let ok = true;
+function planSystem(config, batch) {
     const missing = missingTools(config);
     if (!missing.length) {
-        console.log('system: every tool catpanel uses is installed (firejail, Xvfb, git, cmake, make, a C++ compiler' + (config.network.isolate ? ', ip, iptables)' : ')'));
+        row('tools', 'all there');
     } else {
-        console.log(`system: missing ${missing.map((item) => `${item.tool} (${item.why})`).join(', ')}`);
         const manager = packageManager();
-        if (manager)
-            ok = await runRootSteps(`install them with ${manager.name}`, packageSteps(manager, missing, sudo), options, interactive, manager.hint) && ok;
-        else
-            console.log('  no pacman, apt-get, dnf, zypper, apk or xbps-install here; install them yourself');
+        if (manager) {
+            batch.add(`install ${missing.map((item) => item.tool).join(', ')} with ${manager.name}`, packageSteps(manager, missing, batch.sudo), manager.hint);
+            row('tools', `missing ${missing.map((item) => `${item.tool} (${item.why})`).join(', ')}; installed in the root step`);
+        } else {
+            row('tools', `missing ${missing.map((item) => item.tool).join(', ')}, and no pacman, apt-get, dnf, zypper, apk or xbps-install here; install them yourself`);
+        }
     }
     const kernel = kernelProblems();
     if (!kernel.length) {
-        console.log('kernel: user namespaces and inotify limits suit the bots');
+        row('kernel', 'user namespaces and inotify limits are fine');
     } else {
-        for (const item of kernel)
-            console.log(`kernel: ${item.key} is ${item.value}, wants ${item.exact ? '' : 'at least '}${item.want} (${item.why})`);
-        ok = await withTempFile('99-catpanel.conf', sysctlBody(kernel), (file) => runRootSteps(`write ${SYSCTL_FILE} and apply it`, sysctlSteps(sudo, file), options, interactive)) && ok;
+        batch.add(`set ${kernel.map((item) => `${item.key}=${item.want}`).join(', ')} in ${SYSCTL_FILE}`, sysctlSteps(batch.sudo, batch.file('99-catpanel.conf', sysctlBody(kernel))));
+        row('kernel', `${kernel.map((item) => `${item.key} is ${item.value}`).join(', ')}; raised in the root step`);
     }
     let firejailText = null;
     try {
@@ -1527,13 +1527,158 @@ async function setupSystem(config, options, interactive) {
     }
     const firejail = firejailText === null ? [] : firejailConfigProblems(firejailText, { isolate: config.network.isolate });
     if (!firejail.length) {
-        console.log(`firejail: ${firejailText === null ? `no ${FIREJAIL_CONFIG}, so its defaults apply` : `${FIREJAIL_CONFIG} suits the bots`}`);
+        row('firejail', firejailText === null ? `no ${FIREJAIL_CONFIG}, so its defaults apply` : `${FIREJAIL_CONFIG} is fine`);
     } else {
-        for (const item of firejail)
-            console.log(`firejail: ${FIREJAIL_CONFIG}: ${item.text}`);
-        ok = await withTempFile('firejail.config', fixedFirejailConfig(firejailText), (file) => runRootSteps(`change ${FIREJAIL_CONFIG} (the old one is kept as ${FIREJAIL_CONFIG}.catpanel.bak)`, firejailSteps(sudo, file), options, interactive)) && ok;
+        batch.add(`fix ${FIREJAIL_CONFIG} (${firejail.map((item) => item.text.split(' ').slice(0, 2).join(' ')).join(', ')}; the old file is kept as .catpanel.bak)`, firejailSteps(batch.sudo, batch.file('firejail.config', fixedFirejailConfig(firejailText))));
+        row('firejail', `${firejail.map((item) => item.text).join('; ')}; fixed in the root step`);
     }
-    return ok;
+    return firejail.some((item) => item.fatal) ? 'firejail' : null;
+}
+
+function planRootHelper(config, batch) {
+    const needs = rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path));
+    const helperPath = config.root_helper.path;
+    if (!needs.length) {
+        row('helper', 'not needed by this configuration');
+        return;
+    }
+    let current = false;
+    try {
+        checkHelperFile(helperPath);
+        current = fs.readFileSync(helperPath).equals(fs.readFileSync(REPO_HELPER));
+    } catch {
+    }
+    if (current && spawnSync(config.root_helper.sudo, ['-n', '-l', helperPath], { stdio: 'ignore' }).status === 0) {
+        row('helper', `${helperPath} is current, and sudo runs it without a password`);
+        return;
+    }
+    const rule = sudoersRule(os.userInfo().username, helperPath);
+    const ruleFile = batch.file('catpanel', rule);
+    batch.add(`install the root helper ${helperPath} and the sudoers rule that lets catpanel run it (${SUDOERS_FILE})`, rootSteps({ sudo: batch.sudo, helperPath, ruleFile }).map((step) => step.argv));
+    row('helper', `${helperPath} ${current ? 'is current, but sudo asks a password for it' : 'is missing or old'}; installed in the root step`);
+}
+
+function planRootConf(config, batch) {
+    if (!rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path)).length)
+        return;
+    const entries = rootConfEntries(config);
+    const body = rootConfBody(entries);
+    let current = null;
+    try {
+        current = fs.readFileSync(ROOT_CONF, 'utf8');
+    } catch {
+    }
+    if (!entries.length && current === null) {
+        row('paths', "the helper's built-in paths match this configuration");
+    } else if (current === body) {
+        row('paths', `${ROOT_CONF} matches this configuration`);
+    } else if (!entries.length) {
+        batch.add(`remove ${ROOT_CONF}, whose paths differ from this configuration`, [[batch.sudo, 'rm', '-f', ROOT_CONF]]);
+        row('paths', `${ROOT_CONF} differs from this configuration; removed in the root step`);
+    } else {
+        batch.add(`write ${ROOT_CONF} (${entries.map(([key, value]) => `${key}=${value}`).join(', ')})`, [[batch.sudo, 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644', batch.file('root.conf', body), ROOT_CONF]]);
+        row('paths', `the helper needs ${entries.map(([key]) => key).join(', ')} in ${ROOT_CONF}; written in the root step`);
+    }
+}
+
+function planSeed(config, batch) {
+    const target = config.steam.shared_root;
+    if (steamRootReady(target)) {
+        const vgui = vguiVersionProblem(config, [target]);
+        row('Steam', `${target} is ready${vgui ? `; ${vgui}` : ''}`);
+        return null;
+    }
+    const source = hostSteamRoot();
+    if (!source) {
+        row('Steam', `${target} is missing, and there is no Steam in ~/.steam/steam or ~/.local/share/Steam to copy; install Steam, log in once, then run setup again`);
+        return null;
+    }
+    if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
+        const user = os.userInfo();
+        batch.add(`create ${target} for the shared Steam, owned by you`, [[batch.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', target]]);
+    }
+    row('Steam', `${target} is missing; copied from ${source} after the root step (about 1 GB, without steamapps, userdata, config, logs and appcache)`);
+    return { source, target };
+}
+
+function copySeed(config, seed) {
+    if (!seed)
+        return true;
+    if (!fs.existsSync(seed.target) && !writableDirectory(path.dirname(seed.target))) {
+        row('Steam', `${seed.target} was not created, so nothing was copied`);
+        return false;
+    }
+    console.log(`  copying ${seed.source} to ${seed.target}...`);
+    copySteamSeed(seed.source, seed.target);
+    const vgui = vguiVersionProblem(config, [seed.target]);
+    row('Steam', `copied to ${seed.target}${vgui ? `; ${vgui}` : ''}`);
+    return steamRootReady(seed.target);
+}
+
+function buildCathook(config, batch) {
+    const installed = resolveCathookLibrary(config);
+    if (installed) {
+        row('cathook', installed);
+        return true;
+    }
+    const source = findCathookSource(config);
+    if (!source) {
+        row('cathook', `not installed, and no source tree in ${cathookSourceCandidates(config).join(' or ')}; put pastedhook there (or set paths.cathook_source) and run catpanel update`);
+        return false;
+    }
+    const buildRoot = config.paths.cathook_build_dir;
+    console.log(`  building cathook from ${source}; this takes a few minutes...`);
+    const copy = syncBuildCopy(source, buildRoot);
+    if (!copy.ok) {
+        row('cathook', copy.note);
+        return false;
+    }
+    for (const step of cathookBuildSteps(buildRoot)) {
+        const result = spawnSync(step[0], step.slice(1), { stdio: ['ignore', 'inherit', 'inherit'] });
+        if (result.status !== 0) {
+            row('cathook', `${step.slice(0, 2).join(' ')} failed (${result.error ? result.error.message : `exit ${result.status}`})`);
+            return false;
+        }
+    }
+    const library = builtCathookLibrary(buildRoot);
+    if (!library) {
+        row('cathook', `the build left no libcathook.so in ${path.join(buildRoot, 'build', 'bin')}`);
+        return false;
+    }
+    const bin = path.join(config.paths.cathook_root, 'bin');
+    const targets = staleTargets(library, config.paths.cathook_root);
+    if (writableDirectory(bin)) {
+        installCathook(library, targets);
+        row('cathook', `built and installed in ${bin}`);
+    } else {
+        batch.add(`install cathook into ${bin}`, sudoInstallSteps(batch.sudo, library, targets));
+        row('cathook', `built; installed into ${bin} in the root step`);
+    }
+    return true;
+}
+
+function linkCommand() {
+    const plan = commandLink({ target: SELF });
+    if (plan.state === 'done')
+        return { command: 'catpanel', line: `catpanel is on your PATH (${plan.link})` };
+    if (plan.state === 'not_on_path')
+        return { command: SELF, line: `${plan.dir} is not on your PATH, so type ${SELF}` };
+    if (plan.state === 'taken')
+        return { command: SELF, line: `${plan.link} is something else; left alone, so type ${SELF}` };
+    fs.symlinkSync(SELF, plan.link);
+    return { command: 'catpanel', line: `added ${plan.link}; from now on just type catpanel` };
+}
+
+function hidepidLine() {
+    let mounts = '';
+    try {
+        mounts = fs.readFileSync('/proc/mounts', 'utf8');
+    } catch {
+    }
+    const value = procHidepid(mounts);
+    if (value && hidepidHides(value))
+        return `other users' processes are hidden (hidepid=${value})`;
+    return 'every user can see every process, so another local account could read the Steam passwords on the jailed Steam command lines (ps -ef). Fine on a machine only you use; otherwise sudo mount -o remount,hidepid=invisible /proc and add hidepid=invisible to the proc line of /etc/fstab';
 }
 
 function ipcRows(view) {

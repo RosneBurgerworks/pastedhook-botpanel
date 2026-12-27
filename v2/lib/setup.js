@@ -50,7 +50,7 @@ export function parsePort(text) {
     return port;
 }
 
-export function setupConfig(fileConfig, { accountsFile, network, port, bots }) {
+export function setupConfig(fileConfig, { accountsFile, network, port, bots, count = null }) {
     if (!NETWORK_MODES[network])
         throw new Error(`network must be ${Object.keys(NETWORK_MODES).join(', ')}, not ${network}`);
     const next = structuredClone(fileConfig);
@@ -60,7 +60,7 @@ export function setupConfig(fileConfig, { accountsFile, network, port, bots }) {
     set('paths', { accounts_file: accountsFile });
     set('network', { isolate: NETWORK_MODES[network].isolate, require_vpn: NETWORK_MODES[network].require_vpn });
     set('web', { port });
-    set('bots', { autostart: bots, real_launch: true, count: Math.max(Number(fileConfig.bots?.count ?? 0), ...bots, 0) });
+    set('bots', { autostart: bots, real_launch: true, count: count ?? Math.max(Number(fileConfig.bots?.count ?? 0), ...bots, 0) });
     return next;
 }
 

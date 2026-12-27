@@ -206,7 +206,8 @@ function setupWorld() {
 test('catpanel setup --yes writes the config, makes the accounts file private, sets the password and installs the helper through sudo', () => {
     const w = setupWorld();
     const first = w.run('a made-up panel password\n', 'setup', '--yes', '--accounts', w.accounts, '--network', 'no-vpn', '--bots', 'b1,2', '--password-stdin');
-    assert.equal(first.code, 0, first.stderr + first.stdout);
+    assert.equal(first.code, 1, first.stderr + first.stdout);
+    assert.match(first.stdout, /Not ready yet: fix what is marked above/);
     const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
     assert.deepEqual(written.network, { isolate: true, require_vpn: false });
     assert.deepEqual(written.bots, { autostart: [1, 2], real_launch: true, count: 2 });
@@ -224,10 +225,10 @@ test('catpanel setup --yes writes the config, makes the accounts file private, s
     assert.match(first.stdout, /preflight for b1:[\s\S]*preflight for b2:[\s\S]*FAIL  accounts .*none for b2/);
     assert.ok(!`${first.stdout}${first.stderr}`.includes('made_up_login') && !`${first.stdout}${first.stderr}`.includes('made-up-password'), 'no login or password printed');
     const again = w.run('', 'setup', '--yes', '--accounts', w.accounts, '--network', 'no-vpn', '--bots', '1,2', '--no-root');
-    assert.equal(again.code, 0, again.stderr);
+    assert.equal(again.code, 1, again.stderr);
     assert.match(again.stdout, /already has these settings/);
-    assert.match(again.stdout, /browser password: already set/);
-    assert.match(again.stdout, /root helper: skipped\. To do it yourself:/);
+    assert.match(again.stdout, /password already set/);
+    assert.match(again.stdout, /root is needed for one thing[\s\S]*skipped; you can run the commands above yourself/);
     assert.equal(fs.readFileSync(w.sudoLog, 'utf8').trim().split('\n').length, 3, '--no-root runs no sudo');
     const noTerminal = w.run('', 'setup', '--accounts', w.accounts);
     assert.equal(noTerminal.code, 2);
@@ -382,5 +383,22 @@ test('catpanel go --dry-run starts the panel and its bots in one step and prints
     } finally {
         catpanel('stop', '--dry-run', '--state-dir', dir);
         fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('catpanel setup --yes with no accounts file makes a private template to fill in, and says the bots are not ready yet', () => {
+    const w = setupWorld();
+    try {
+        const missing = path.join(w.dir, 'new', 'accounts.txt');
+        const result = w.run('a made-up panel password\n', 'setup', '--yes', '--accounts', missing, '--network', 'no-vpn', '--password-stdin', '--no-root');
+        assert.equal(result.code, 1, result.stderr);
+        assert.equal(fs.statSync(missing).mode & 0o777, 0o600);
+        assert.match(fs.readFileSync(missing, 'utf8'), /^# one Steam account per line, login:password; bot N uses line N\n$/);
+        assert.match(result.stdout, /accounts {3}\S+: no accounts yet; put one login:password per line in it, private \(mode 600\)/);
+        assert.match(result.stdout, /root is needed for one thing[\s\S]*skipped/);
+        assert.match(result.stdout, /preflight for b1: FAILED/);
+        assert.equal(JSON.parse(fs.readFileSync(w.configFile, 'utf8')).bots.count, 0);
+    } finally {
+        fs.rmSync(w.dir, { recursive: true, force: true });
     }
 });

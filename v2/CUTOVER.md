@@ -8,7 +8,7 @@ v2 never stops, changes or removes anything of the old panel. Both can run at th
 catpanel setup
 ```
 
-Setup asks its questions once, then checks the system and offers sudo commands for whatever is missing: packages, sysctls, `firejail.config`, the shared Steam, cathook and the root helper. Run it again after any change; it only does what is still missing. It ends with the preflight of the bots it starts. Every line should say OK (WARN lines are advice).
+Setup asks only what it cannot find out (the network when no VPN is up, how many bots, a web page password, where the accounts file is when it is not where setup looks). It shows everything that needs root (packages, sysctls, `firejail.config`, the root helper, the shared Steam folder) and runs it after one yes, with one sudo password. It builds what is missing, runs preflight, and offers to start the bots. Run it again after any change; it only does what is still missing.
 
 ## 2. Try v2 beside the old panel
 
