@@ -85,7 +85,7 @@ commands:
                         clear removes it; bots pick it up at their next start
   steam-seed [status|backup [FILE]|restore [FILE]]
                         the shared Steam the bots run (the VGUI client): its build and backups; back it up (an archive
-                        of about 1 GB in <state_dir>, without steamapps, logs and local.vdf), or put it back from one
+                        of about 1.5 GB in <state_dir>, without steamapps, logs and local.vdf), or put it back from one
   crash <bot> [latest|ID] list the bot's crash bundles, or show one (exit, state, files, the start of gdb.txt)
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
