@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { validateConfig } from '../lib/config.js';
+import { parseVdf, setVdfPath, stringifyVdf } from '../lib/vdf.js';
+import { localConfigFiles, steamLaunchOptions, tf2Script, writeTf2LaunchOptions, applaunchScript } from '../lib/game.js';
+import { MetricsSampler, parseProcStat, findInTree } from '../lib/metrics.js';
+import { bundleId, findCoredumpPid, gdbReport, listBundles, pruneBundles, readBundle, tailLines, validBundleId, writeBundle } from '../lib/crash.js';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-phase8-'));
+
+test('VDF: Steam\'s KeyValues text reads and writes back, keys match without case, escapes survive', () => {
+    const text = '"UserLocalConfigStore"\n{\n\t"software"\n\t{\n\t\t"valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n\t\t\t\t\t"440"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LastPlayed"\t\t"1700000000"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t// a comment\n\t"friends"  { "x" "y \\"quoted\\" \\\\ back" }\n}\n';
+    const root = parseVdf(text);
+    assert.equal(root.UserLocalConfigStore.software.valve.Steam.apps['440'].LastPlayed, '1700000000');
+    assert.equal(root.UserLocalConfigStore.friends.x, 'y "quoted" \\ back');
+    setVdfPath(root, ['UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', '440', 'LaunchOptions'], 'bash -c \'echo "hi"\' %command%');
+    assert.equal(root.UserLocalConfigStore.software.valve.Steam.apps['440'].LaunchOptions, 'bash -c \'echo "hi"\' %command%', 'the existing lower-case keys were used');
+    const again = parseVdf(stringifyVdf(root));
+    assert.deepEqual(again, root);
+    assert.throws(() => parseVdf('"a" { "b" "c"'), /missing }/);
+    assert.throws(() => parseVdf('"a" "unterminated'), /unterminated/);
+});
+
+test('Steam launch mode: the launch options run the direct-mode script through bash -c around %command%, written only inside the bot\'s own userdata', () => {
+    const dir = tmp();
+    try {
+        const config = validateConfig({ game: { launch_mode: 'steam', window_options: "-w 640 -h 480 +echo it's" } });
+        const context = { botId: 3, name: 'b3', gamePath: "/home/u/pup_tf2", runtimeScript: null, steamid32: 42, preload: '/home/u/.glAbc', lineBuffered: false, consoleLog: true, display: ':103', xauthority: '', lavapipePresent: false };
+        const options = steamLaunchOptions(config, context);
+        assert.match(options, /^bash -c '.*' catpanel-tf2 %command%$/s);
+        const direct = tf2Script(config, context);
+        assert.ok(direct.includes("'"), 'the direct script has a single quote to carry');
+        const parsed = spawnSync('bash', ['-c', 'eval "set -- $OPTIONS"; printf "%s\\n%s\\n%s" "$1 $2" "$3" "$4 $5"'], { encoding: 'utf8', env: { PATH: process.env.PATH, OPTIONS: options.replace('%command%', '/fake/tf_linux64') } }).stdout.split('\n');
+        assert.equal(parsed[0], 'bash -c');
+        assert.equal(parsed.slice(1, -1).join('\n'), direct, 'Steam hands bash exactly the direct-mode script');
+        assert.equal(parsed.at(-1), 'catpanel-tf2 /fake/tf_linux64');
+        assert.match(direct, /^cd "\/home\/u\/pup_tf2" && /);
+        assert.ok(direct.includes('LD_PRELOAD="/home/u/.glAbc"'));
+        const steamRoot = path.join(dir, 'home', '.local/share/Steam');
+        fs.mkdirSync(path.join(steamRoot, 'userdata', '77', 'config'), { recursive: true });
+        fs.mkdirSync(path.join(steamRoot, 'userdata', 'anonymous'), { recursive: true });
+        fs.writeFileSync(path.join(steamRoot, 'userdata', '77', 'config', 'localconfig.vdf'), '"UserLocalConfigStore"\n{\n\t"friends"\t\t"kept"\n}\n');
+        assert.deepEqual(localConfigFiles(steamRoot, 42).map((file) => path.relative(steamRoot, file)), ['userdata/42/config/localconfig.vdf', 'userdata/77/config/localconfig.vdf']);
+        const result = writeTf2LaunchOptions(steamRoot, 42, options, [path.join(dir, 'home')]);
+        assert.deepEqual(result.problems, []);
+        assert.equal(result.written.length, 2);
+        const kept = parseVdf(fs.readFileSync(path.join(steamRoot, 'userdata', '77', 'config', 'localconfig.vdf'), 'utf8')).UserLocalConfigStore;
+        assert.equal(kept.friends, 'kept');
+        assert.equal(kept.Software.Valve.Steam.apps['440'].LaunchOptions, options);
+        const outside = path.join(dir, 'elsewhere');
+        fs.mkdirSync(outside);
+        fs.rmSync(path.join(steamRoot, 'userdata', '77'), { recursive: true });
+        fs.symlinkSync(outside, path.join(steamRoot, 'userdata', '77'));
+        const refused = writeTf2LaunchOptions(steamRoot, 42, options, [path.join(dir, 'home')]);
+        assert.equal(refused.written.length, 1);
+        assert.match(refused.problems[0], /outside the bot's own directories/);
+        assert.deepEqual(fs.readdirSync(outside), ['config'], 'nothing written through the link but the directory');
+        assert.equal(applaunchScript({ launcher: '/home/u/.steam/steam/steam.sh', display: ':103' }), 'DISPLAY=:103 XAUTHORITY="" PULSE_SERVER="unix:/tmp/pulse.sock" "/home/u/.steam/steam/steam.sh" -applaunch 440');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('metrics: /proc stat fields, Steam and TF2 trees apart, CPU from the tick difference', () => {
+    const line = (pid, comm, ppid, utime, threads, rss) => `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1 0 0 0 0 0 ${utime} 0 0 0 20 0 ${threads} 0 5000 1000 ${rss}`;
+    assert.deepEqual(parseProcStat(line(10, 'tf (x) y', 1, 300, 12, 2560)), { pid: 10, comm: 'tf (x) y', state: 'S', ppid: 1, pgrp: 10, utime: 300, stime: 0, threads: 12, starttime: 5000, rss: 2560 });
+    const table = (ticks) => new Map([
+        [100, parseProcStat(line(100, 'steam', 1, ticks.steam, 30, 25600))],
+        [101, parseProcStat(line(101, 'steamwebhelper', 100, 0, 10, 12800))],
+        [200, parseProcStat(line(200, 'tf_linux64', 100, ticks.game, 40, 256000))]
+    ]);
+    assert.equal(findInTree(table({ steam: 0, game: 0 }), 100, 'tf_linux64').pid, 200);
+    let now = 0;
+    const sampler = new MetricsSampler({ now: () => now });
+    const first = sampler.measure(table({ steam: 100, game: 1000 }), 1, { steam: 100, game: 200 });
+    assert.deepEqual(first.steam, { processes: 2, rss_mb: 150, threads: 40, cpu: null });
+    assert.deepEqual(first.game, { processes: 1, rss_mb: 1000, threads: 40, cpu: null });
+    now = 10000;
+    const second = sampler.measure(table({ steam: 150, game: 1500 }), 1, { steam: 100, game: 200 });
+    assert.equal(second.steam.cpu, 5);
+    assert.equal(second.game.cpu, 50);
+    assert.deepEqual(second.total, { rss_mb: 1150, cpu: 55 });
+    now = 20000;
+    assert.equal(sampler.measure(table({ steam: 200, game: 1600 }), 1, { steam: 100, game: 999 }).game, null, 'a TF2 that is gone has no numbers');
+});
+
+test('crash bundles: ids sort by time, retention keeps the newest and only the newest cores, tails and reads', () => {
+    const dir = tmp();
+    try {
+        const config = validateConfig({ paths: { state_dir: dir }, crash: { keep: 2, keep_cores: 1 } });
+        assert.equal(bundleId(Date.UTC(2026, 11, 27, 10, 5, 6, 7), 'game'), '2026-12-27T10-05-06-007Z-game');
+        assert.ok(validBundleId('2026-12-27T10-05-06-007Z-steam'));
+        assert.ok(!validBundleId('../x'));
+        const log = path.join(dir, 'game.log');
+        fs.writeFileSync(log, Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n') + '\n');
+        assert.equal(tailLines(log, 3), 'line 47\nline 48\nline 49\n');
+        assert.equal(tailLines(path.join(dir, 'missing'), 3), '');
+        for (const [offset, core] of [[1, true], [2, true], [3, true]]) {
+            const bundle = writeBundle(config, 'b1', { kind: 'game', at: Date.UTC(2026, 11, 27, 10, 0, offset), code: 139, signal: null }, { 'game.log': 'x\n', 'empty.log': '' });
+            if (core)
+                fs.writeFileSync(path.join(bundle.dir, 'core'), 'made-up core');
+        }
+        assert.deepEqual(pruneBundles(config, 'b1'), ['2026-12-27T10-00-01-000Z-game']);
+        const left = listBundles(config, 'b1');
+        assert.deepEqual(left.map((bundle) => bundle.id), ['2026-12-27T10-00-03-000Z-game', '2026-12-27T10-00-02-000Z-game']);
+        assert.deepEqual(left.map((bundle) => bundle.files.some((file) => file.name === 'core')), [true, false]);
+        const read = readBundle(config, 'b1', left[0].id);
+        assert.equal(read.code, 139);
+        assert.deepEqual(read.files.map((file) => file.name).sort(), ['core', 'game.log', 'summary.json']);
+        assert.equal(readBundle(config, 'b1', '../../etc'), null);
+        assert.equal(fs.statSync(path.join(left[0].dir, 'summary.json')).mode & 0o777, 0o600);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('the gdb report: coredumpctl info, dump and gdb --batch on the core, the core removed unless kept, and the pid found by name when IPC never gave it', async () => {
+    const dir = tmp();
+    try {
+        const calls = [];
+        const run = async (command, args) => {
+            calls.push([command, ...args]);
+            if (command === 'coredumpctl' && args.includes('list'))
+                return { ok: true, text: JSON.stringify([{ pid: 4321, exe: '/x/tf_linux64' }]) };
+            if (command === 'coredumpctl' && args.includes('dump')) {
+                fs.writeFileSync(args.find((arg) => arg.startsWith('--output=')).slice(9), 'made-up core');
+                return { ok: true, text: '' };
+            }
+            if (command === 'coredumpctl')
+                return { ok: true, text: 'PID: 4321 (tf_linux64)\nSignal: 11 (SEGV)' };
+            return { ok: true, text: '#0 0x1 in CatBot::Update ()\n' };
+        };
+        const report = await gdbReport({ dir, pid: null, since: Date.now() - 60000, binary: '/x/tf_linux64', keepCore: false, run });
+        assert.equal(report.pid, 4321);
+        const text = fs.readFileSync(path.join(dir, 'gdb.txt'), 'utf8');
+        assert.match(text, /\[pid\] the only tf_linux64 core since the launch/);
+        assert.match(text, /Signal: 11 \(SEGV\)/);
+        assert.match(text, /CatBot::Update/);
+        assert.equal(fs.existsSync(path.join(dir, 'core')), false, 'the core is deleted unless game.core_dumps keeps it');
+        assert.deepEqual(calls.at(-1).slice(0, 6), ['gdb', '-n', '-q', '--batch', '/x/tf_linux64', path.join(dir, 'core')]);
+        await gdbReport({ dir, pid: 4321, since: 0, binary: '/x/tf_linux64', keepCore: true, run });
+        assert.equal(fs.statSync(path.join(dir, 'core')).mode & 0o777, 0o600);
+        const two = async (command) => (command === 'coredumpctl' ? { ok: true, text: JSON.stringify([{ pid: 1 }, { pid: 2 }]) } : { ok: false, text: '' });
+        assert.match((await findCoredumpPid({ since: 0, run: two })).note, /2 tf_linux64 cores since the launch/);
+        const none = async () => ({ ok: false, text: 'No coredumps found.', error: 'Command failed' });
+        await gdbReport({ dir, pid: 77, since: 0, binary: '/x', keepCore: false, run: none });
+        assert.match(fs.readFileSync(path.join(dir, 'gdb.txt'), 'utf8'), /\[core\] none stored for pid 77: No coredumps found\. Cores are stored while TF2 runs with ulimit -c unlimited/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

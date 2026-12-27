@@ -14,7 +14,9 @@ import { VERSION } from '../lib/version.js';
 import { SessionStore, passwordProblem, readAuthFile, revokeAllSessions, setPassword } from '../lib/auth.js';
 import { legacyQueryResult } from '../lib/ipc.js';
 import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
-import { DEFAULT_IPCD, REPO_ROOT, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, ensureIpcd, networkMode, parseBots, parsePort, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
+import { DEFAULT_IPCD, REPO_ROOT, ROOT_CONF, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, copySteamSeed, ensureIpcd, hostSteamRoot, networkMode, parseBots, parsePort, rootConfBody, rootConfEntries, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
+import { steamRootReady, vguiVersionProblem } from '../lib/steam.js';
+import { cathookLibraryCandidates, resolveCathookLibrary } from '../lib/game.js';
 import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
@@ -30,18 +32,22 @@ import { accountFor, generationFile, generationHistory, generationOf, generation
 import { API_KEY_PATTERN, readApiKey } from '../lib/bans.js';
 import { readWebhook, validWebhook, webhookId } from '../lib/discord.js';
 import { removeSecretFile, writeSecretFile } from '../lib/secrets.js';
+import { crashesDir, listBundles, readBundle } from '../lib/crash.js';
 import { copyNavmeshes, navmeshFiles, navmeshMapsDir, staleNavmeshes, sudoNavmeshSteps, syncNavmeshCheckout } from '../lib/navmesh.js';
-import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, kernelProblems, missingTools, packageManager, packageSteps, sysctlBody, sysctlSteps } from '../lib/host.js';
+import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, hidepidHides, kernelProblems, missingTools, packageManager, packageSteps, procHidepid, sysctlBody, sysctlSteps } from '../lib/host.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
 const EXIT = { ok: 0, error: 1, usage: 2, notRunning: 3 };
 
-const HELP = `catpanel ${VERSION}: bot panel v2 (phases 1-6, phase 7 prep)
+const HELP = `catpanel ${VERSION}: bot panel v2
 
 usage: catpanel <command> [options]
 
 commands:
+  go [bots]             the one command: the first time it runs setup, then starts the panel when it is not running
+                        and starts the bots (the ones given, else bots.autostart, else every bot slot), and prints the
+                        web page's address. catpanel with no command, on a terminal, opens a menu of the usual steps
   setup                 once, for real runs: asks a few questions, writes the config, makes the accounts file
                         private, checks the system packages, kernel settings and firejail.config and offers the sudo
                         commands that fix them, builds catpanel-ipcd, sets the browser password, installs the root
@@ -73,6 +79,7 @@ commands:
   bans set-key          save a Steam Web API key (prompt, or --stdin); bans clear-key removes it
   discord [status]      the Discord webhook the bots report to; discord set saves one (prompt, or --stdin), discord
                         clear removes it; bots pick it up at their next start
+  crash <bot> [latest|ID] list the bot's crash bundles, or show one (exit, state, files, the start of gdb.txt)
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
   preflight             read-only checks before a real start of one bot (--bot N, default 1; exit 1 when one fails)
@@ -219,9 +226,9 @@ async function commandStatus(options) {
         console.log('bots: none started');
         return EXIT.ok;
     }
-    const rows = [['bot', 'state', 'for', 'attempt', 'display', 'steam/game pid', 'reason']];
+    const rows = [['bot', 'state', 'for', 'attempt', 'display', 'steam/game pid', 'ram cpu', 'reason']];
     for (const bot of state.bots)
-        rows.push([bot.bot, bot.state, age(bot.for_seconds), bot.attempt, bot.display || '-', `${bot.pids.steam || '-'}/${bot.pids.game || '-'}`, bot.reason || '']);
+        rows.push([bot.bot, bot.state, age(bot.for_seconds), bot.attempt, bot.display || '-', `${bot.pids.steam || '-'}/${bot.pids.game || '-'}`, metricsCell(bot.metrics), bot.reason || '']);
     printTable(rows);
     const queue = health.bots?.start_queue;
     if (queue && (queue.queued.length || queue.booting.length))
@@ -854,6 +861,10 @@ async function commandSetup(options) {
         return EXIT.error;
     await setupPassword(config, options, interactive);
     const rootDone = await setupRoot(config, options, interactive);
+    const pathsDone = await setupRootConf(config, options, interactive);
+    const seedDone = await setupSeed(config, options, interactive);
+    const cathookDone = await setupCathook(config, options, interactive);
+    setupHidepid();
     const command = await setupLink(interactive);
     let ready = true;
     for (const [index, botId] of (bots.length ? bots : [1]).entries()) {
@@ -863,7 +874,7 @@ async function commandSetup(options) {
         ready &&= report.ok;
     }
     console.log(ready ? `\nready: run ${command} start${bots.length ? ` (it starts ${bots.map((id) => `b${id}`).join(', ')})` : ''}` : `\nfix the FAIL lines above, then run ${command} setup again`);
-    return rootDone && systemDone ? EXIT.ok : EXIT.error;
+    return rootDone && systemDone && pathsDone && seedDone && cathookDone ? EXIT.ok : EXIT.error;
 }
 
 async function commandDryRun(options) {
@@ -1012,6 +1023,162 @@ async function commandAuth(options) {
         return EXIT.ok;
     default:
         throw new UsageError('auth needs set-password, status or logout-all');
+    }
+}
+
+function exitText(entry) {
+    if (entry.signal)
+        return `signal ${entry.signal}`;
+    return entry.code === null || entry.code === undefined ? 'exit unknown' : `code ${entry.code}`;
+}
+
+async function commandCrash(options) {
+    if (options.positional[1] === undefined)
+        throw new UsageError('crash needs a bot: catpanel crash b1 [latest|<id>]');
+    const name = botName(botOption(options.positional[1]));
+    const { config } = resolve(options);
+    const bundles = listBundles(config, name);
+    const id = options.positional[2];
+    if (id === undefined) {
+        if (options.json) {
+            console.log(JSON.stringify({ bot: name, dir: crashesDir(config, name), crashes: bundles }, null, 2));
+            return EXIT.ok;
+        }
+        if (!bundles.length) {
+            console.log(`${name}: no crash bundles (${crashesDir(config, name)})`);
+            return EXIT.ok;
+        }
+        const rows = [['id', 'what', 'exit', 'state', 'files']];
+        for (const bundle of bundles)
+            rows.push([bundle.id, bundle.kind === 'steam' ? 'Steam' : 'TF2', exitText(bundle), bundle.state ?? '-', bundle.files.map((file) => file.name).filter((file) => file !== 'summary.json').join(' ')]);
+        printTable(rows);
+        console.log(`catpanel crash ${name} latest (or an id) shows one; they are in ${crashesDir(config, name)}`);
+        return EXIT.ok;
+    }
+    const chosen = id === 'latest' ? bundles[0] : bundles.find((bundle) => bundle.id === id);
+    if (!chosen)
+        throw new UsageError(bundles.length ? `${name} has no crash bundle ${id}; catpanel crash ${name} lists them` : `${name} has no crash bundles`);
+    const bundle = readBundle(config, name, chosen.id);
+    if (options.json) {
+        console.log(JSON.stringify(bundle, null, 2));
+        return EXIT.ok;
+    }
+    console.log(`${bundle.id}: ${bundle.kind === 'steam' ? 'Steam' : 'TF2'} ${exitText(bundle)} in state ${bundle.state}, attempt ${bundle.attempt}${bundle.launch_mode ? `, launch mode ${bundle.launch_mode}` : ''}`);
+    if (bundle.fatal_line)
+        console.log(`fatal line: ${bundle.fatal_line}`);
+    if (bundle.ipc)
+        console.log(`IPC peer: ${bundle.ipc.id} (${bundle.ipc.name || 'no name'})`);
+    for (const file of bundle.files)
+        console.log(`  ${path.join(bundle.dir, file.name)}  ${file.bytes} bytes`);
+    const gdb = path.join(bundle.dir, 'gdb.txt');
+    if (fs.existsSync(gdb)) {
+        console.log('\ngdb.txt, first 60 lines:');
+        console.log(fs.readFileSync(gdb, 'utf8').split('\n').slice(0, 60).join('\n'));
+    } else if (bundle.kind === 'game' && !config.game.gdb_crash_reports) {
+        console.log('\nno gdb report: game.gdb_crash_reports is off (catpanel config, or the config file)');
+    }
+    return EXIT.ok;
+}
+
+function metricsCell(metrics) {
+    const total = metrics?.total;
+    if (!total)
+        return '-';
+    return `${total.rss_mb} MB${total.cpu === null || total.cpu === undefined ? '' : ` ${Math.round(total.cpu)}%`}`;
+}
+
+async function commandGo(options) {
+    const target = options.positional[1];
+    const { mode } = resolve(options);
+    const file = options.config ? path.resolve(options.config) : DEFAULT_CONFIG_PATH;
+    if (mode === 'real' && !fs.existsSync(file)) {
+        if (!process.stdin.isTTY)
+            throw new UsageError('there is no configuration yet; run catpanel setup on a terminal first');
+        console.log('catpanel go: there is no configuration yet, so setup runs first\n');
+        const code = await commandSetup({ ...options, positional: ['setup'] });
+        if (code !== EXIT.ok)
+            return code;
+    }
+    const config = resolve(options).config;
+    let daemon = daemonInfo(config);
+    if (daemon.pid) {
+        console.log(`catpanel is running (pid ${daemon.pid})`);
+    } else {
+        const started = await commandStart({ ...options, positional: ['start'], foreground: false });
+        if (started !== EXIT.ok)
+            return started;
+        daemon = daemonInfo(config);
+    }
+    const selection = target ?? (config.bots.autostart.length ? null : config.bots.count ? 'all' : null);
+    if (selection) {
+        const picked = parseBotSelection(selection, { count: config.bots.count });
+        if (picked.error)
+            throw new UsageError(picked.error);
+        if (mode === 'real' && !options.force && picked.ids.length) {
+            const report = await runPreflight(config, { botId: picked.ids[0], mode: 'real', host: { repoHelper: REPO_HELPER } });
+            if (!report.ok) {
+                console.log(`preflight for ${report.bot}:`);
+                printPreflight(report, { problemsOnly: true });
+                console.log('fix the FAIL lines, or run catpanel go again with --force');
+                return EXIT.error;
+            }
+        }
+        const result = await api(daemon, 'POST', '/api/bots/start', { bots: selection });
+        console.log(`starting: ${result.started.join(' ') || 'no bot'}`);
+        for (const skipped of result.skipped ?? [])
+            console.log(`  skipped ${skipped.bot}: ${skipped.reason}`);
+    } else if (config.bots.autostart.length) {
+        console.log(`the panel starts ${config.bots.autostart.map((id) => `b${id}`).join(' ')} by itself (bots.autostart)`);
+    } else {
+        console.log('no bot to start: set the number of bot slots with catpanel bots N, or on the web page, then run catpanel go again');
+    }
+    console.log(`web page: ${daemon.info?.url ?? '(see catpanel status)'}. catpanel status shows the bots, catpanel stop stops everything.`);
+    return EXIT.ok;
+}
+
+async function commandMenu(options) {
+    for (;;) {
+        const { config } = resolve(options);
+        const daemon = daemonInfo(config);
+        let line = 'catpanel is not running';
+        if (daemon.pid) {
+            line = `catpanel is running (pid ${daemon.pid})`;
+            try {
+                const health = await api(daemon, 'GET', '/api/health');
+                const counts = Object.entries(health.bots.by_state).map(([state, count]) => `${count} ${state}`).join(', ');
+                line = `catpanel is running at ${daemon.info.url}: ${counts || 'no bots started'}`;
+            } catch {
+            }
+        }
+        console.log(`\n${line}\n  1  start the panel and the bots (go)\n  2  status\n  3  stop the panel and every bot\n  4  restart the panel, keep the bots (reload)\n  5  update (pull, build cathook, navmeshes)\n  6  setup (check and fix this machine)\n  7  the log of a bot\n  8  the last crash of a bot\n  h  every command\n  q  quit`);
+        const choice = (await ask('choice')).trim().toLowerCase();
+        const base = { ...options, positional: [] };
+        try {
+            switch (choice) {
+            case '1': await commandGo({ ...base, positional: ['go'] }); break;
+            case '2': await commandStatus({ ...base, positional: ['status'] }); break;
+            case '3':
+                if (await confirm('Stop the panel and every bot?', true))
+                    await commandStop({ ...base, positional: ['stop'] });
+                break;
+            case '4': await commandReload({ ...base, positional: ['reload'] }); break;
+            case '5': await commandUpdate({ ...base, positional: ['update'] }); break;
+            case '6': await commandSetup({ ...base, positional: ['setup'] }); break;
+            case '7':
+            case '8': {
+                const bot = (await ask('which bot (b1, 2, ...)')).trim();
+                if (bot)
+                    await (choice === '7' ? commandLogs({ ...base, positional: ['logs', bot] }) : commandCrash({ ...base, positional: ['crash', bot, 'latest'] }));
+                break;
+            }
+            case 'h': process.stdout.write(HELP); break;
+            case 'q': return EXIT.ok;
+            case '': break;
+            default: console.log(`there is no choice ${choice}`);
+            }
+        } catch (error) {
+            console.error(`catpanel: ${error.message}`);
+        }
     }
 }
 
@@ -1249,6 +1416,88 @@ async function withTempFile(name, body, work) {
     }
 }
 
+async function setupSeed(config, options, interactive) {
+    const target = config.steam.shared_root;
+    if (steamRootReady(target)) {
+        const vgui = vguiVersionProblem(config, [target]);
+        console.log(`shared Steam: ${target} is ready${vgui ? `; ${vgui}` : ''}`);
+        return true;
+    }
+    const source = hostSteamRoot();
+    if (!source) {
+        console.log(`shared Steam: ${target} is not a Steam install, and there is no Steam in ~/.steam/steam or ~/.local/share/Steam to copy; install Steam, log in once, then run setup again`);
+        return false;
+    }
+    console.log(`shared Steam: ${target} is missing. Setup copies ${source} there without steamapps, userdata, config, logs and appcache, and links steamapps back to ${source}/steamapps, as bot.js did (about 1 GB).`);
+    if (!await confirm('Copy it now?', interactive)) {
+        console.log('  skipped');
+        return true;
+    }
+    if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
+        const user = os.userInfo();
+        const made = await runRootSteps(`create ${target}, owned by you`, [[config.root_helper.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', target]], options, interactive);
+        if (!made || !fs.existsSync(target))
+            return false;
+    }
+    console.log('  copying...');
+    copySteamSeed(source, target);
+    const vgui = vguiVersionProblem(config, [target]);
+    console.log(`shared Steam: copied ${source} to ${target}${vgui ? `; ${vgui}` : ''}`);
+    return steamRootReady(target);
+}
+
+async function setupRootConf(config, options, interactive) {
+    if (!rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path)).length)
+        return true;
+    const entries = rootConfEntries(config);
+    const body = rootConfBody(entries);
+    let current = null;
+    try {
+        current = fs.readFileSync(ROOT_CONF, 'utf8');
+    } catch {
+    }
+    if (!entries.length && current === null) {
+        console.log('root helper paths: its built-in paths match this configuration');
+        return true;
+    }
+    if (current === body) {
+        console.log(`root helper paths: ${ROOT_CONF} matches this configuration`);
+        return true;
+    }
+    if (!entries.length)
+        return runRootSteps(`remove ${ROOT_CONF}, whose paths differ from this configuration`, [[config.root_helper.sudo, 'rm', '-f', ROOT_CONF]], options, interactive);
+    console.log(`root helper paths: ${entries.map(([key, value]) => `${key}=${value}`).join(', ')} differ from the helper's built-in ones`);
+    return withTempFile('root.conf', body, (file) => runRootSteps(`write ${ROOT_CONF}`, [[config.root_helper.sudo, 'install', '-D', '-o', 'root', '-g', 'root', '-m', '0644', file, ROOT_CONF]], options, interactive));
+}
+
+async function setupCathook(config, options, interactive) {
+    const library = resolveCathookLibrary(config);
+    if (library) {
+        console.log(`cathook: ${library}`);
+        return true;
+    }
+    console.log(`cathook: none of ${cathookLibraryCandidates(config).join(', ')} exists; setup builds and installs it as catpanel update does`);
+    if (!await confirm('Build and install cathook now? It takes a few minutes', interactive)) {
+        console.log('  skipped; catpanel update does it later');
+        return true;
+    }
+    return updateCathook(config, { ...options, 'no-pull': true }, false);
+}
+
+function setupHidepid() {
+    let mounts = '';
+    try {
+        mounts = fs.readFileSync('/proc/mounts', 'utf8');
+    } catch {
+    }
+    const value = procHidepid(mounts);
+    if (value && hidepidHides(value)) {
+        console.log(`proc: /proc hides other users' processes (hidepid=${value})`);
+        return;
+    }
+    console.log('proc: every user can see every process, so another local account could read the Steam passwords on the jailed Steam command lines (ps -ef). On a machine only you use, that does not matter. Otherwise: sudo mount -o remount,hidepid=invisible /proc, and add hidepid=invisible to the options of the proc line in /etc/fstab (with gid=<a group> for tools that must see every process).');
+}
+
 async function setupSystem(config, options, interactive) {
     const sudo = config.root_helper.sudo;
     let ok = true;
@@ -1412,6 +1661,8 @@ async function commandIpc(options) {
 async function main(argv) {
     const options = parseArgs(argv);
     const command = options.positional[0];
+    if (!command && !options.help && !options.h && process.stdin.isTTY && process.stdout.isTTY)
+        return commandMenu(options);
     if (!command || options.help || options.h || command === 'help') {
         process.stdout.write(HELP);
         return command || options.help || options.h ? EXIT.ok : EXIT.usage;
@@ -1432,6 +1683,8 @@ async function main(argv) {
     case 'accounts': return commandAccounts(options);
     case 'bans': return commandBans(options);
     case 'discord': return commandDiscord(options);
+    case 'crash': return commandCrash(options);
+    case 'go': return commandGo(options);
     case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);

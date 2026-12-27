@@ -152,3 +152,44 @@ export function commandLink({ home = os.homedir(), envPath = process.env.PATH ??
         return { link, state: 'done' };
     return { link, state: 'taken' };
 }
+
+export const ROOT_CONF = '/etc/catpanel/root.conf';
+export const SEED_EXCLUDES = Object.freeze(['steamapps', 'steamapps_old', 'userdata', 'config', 'logs', 'appcache']);
+
+export function rootConfEntries(config, { home = os.homedir() } = {}) {
+    const wanted = [
+        ['OVERLAY_ROOT', config.steam.overlay_dir, '/opt/cathook/steam-overlays'],
+        ['SHARED_STEAM', config.steam.shared_root, '/opt/catbot-shared-steam'],
+        ['INSTANCES_DIR', config.paths.instances_dir, path.join(home, '.local/state/catpanel/instances')],
+        ['STEAMAPPS_SOURCE', config.steam.steamapps_source, path.join(home, '.steam/steam/steamapps')]
+    ];
+    return wanted.filter(([, value, builtIn]) => value && path.resolve(value) !== builtIn).map(([key, value]) => [key, path.resolve(value)]);
+}
+
+export function rootConfBody(entries) {
+    return entries.length ? `# Written by catpanel setup: paths the root helper uses instead of its built-in ones.\n${entries.map(([key, value]) => `${key}=${value}`).join('\n')}\n` : '';
+}
+
+export function hostSteamRoot({ home = os.homedir(), ready = (dir) => fs.existsSync(path.join(dir, 'steam.sh')) && fs.existsSync(path.join(dir, 'ubuntu12_32')) } = {}) {
+    for (const candidate of [path.join(home, '.steam/steam'), path.join(home, '.local/share/Steam'), path.join(home, '.steam/debian-installation')]) {
+        try {
+            const real = fs.realpathSync(candidate);
+            if (ready(real))
+                return real;
+        } catch {
+        }
+    }
+    return null;
+}
+
+export function copySteamSeed(source, target) {
+    fs.mkdirSync(target, { recursive: true, mode: 0o755 });
+    for (const entry of fs.readdirSync(source)) {
+        if (SEED_EXCLUDES.includes(entry))
+            continue;
+        fs.cpSync(path.join(source, entry), path.join(target, entry), { recursive: true, force: true, preserveTimestamps: true, verbatimSymlinks: true });
+    }
+    const steamapps = path.join(target, 'steamapps');
+    fs.rmSync(steamapps, { force: true });
+    fs.symlinkSync(fs.realpathSync(path.join(source, 'steamapps')), steamapps);
+}

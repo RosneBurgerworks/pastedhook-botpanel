@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 
 const args = process.argv.slice(2);
 const loginAt = args.indexOf('-login');
@@ -30,6 +31,29 @@ function say(line, file) {
 const shown = args.map((arg, position) => (loginAt !== -1 && position === loginAt + 2 ? '<password>' : arg));
 const credentialEnv = ['CATPANEL_STEAM_LOGIN', 'CATPANEL_STEAM_PASSWORD'].some((name) => name in process.env);
 const hardwareEnv = ['CAT_STEAM_TXTMODE_SYNTHETIC_HARDWARE', 'CAT_STEAM_TXTMODE_HARDWARE_SEED'].some((name) => name in process.env);
+const steamDir = path.join(process.env.HOME || '.', '.steam');
+const pidFile = path.join(steamDir, 'fake-steam.pid');
+const requestFile = path.join(steamDir, 'fake-applaunch');
+if (args.includes('-applaunch')) {
+    let running = 0;
+    try {
+        running = Number.parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
+        process.kill(running, 0);
+    } catch {
+        running = 0;
+    }
+    if (!running) {
+        process.stdout.write('fake steam: -applaunch, but no Steam is running\n');
+        process.exit(1);
+    }
+    fs.writeFileSync(requestFile, `${args.slice(args.indexOf('-applaunch') + 1).join(' ')}\n`);
+    process.stdout.write(`fake steam: handed -applaunch ${args[args.indexOf('-applaunch') + 1]} to the running Steam (pid ${running})\n`);
+    process.exit(0);
+}
+if (!args.includes('--reset')) {
+    fs.mkdirSync(steamDir, { recursive: true });
+    fs.writeFileSync(pidFile, `${process.pid}\n`);
+}
 say(`${stamp()} Startup - updater built Dec 23 2026 00:00:00 (fake steam for catpanel dry runs)`, 'bootstrap_log.txt');
 say(`Steam logging initialized: directory: ${logsDir}`);
 say(`${stamp()} fake steam: argv ${shown.join(' ')}`);
@@ -67,7 +91,30 @@ if (crashMs > 0) {
         process.exit(134);
     }, crashMs);
 }
-setInterval(() => {}, 60000);
+let game = null;
+setInterval(() => {
+    if (game || !fs.existsSync(requestFile))
+        return;
+    fs.rmSync(requestFile, { force: true });
+    const localconfig = path.join(process.env.HOME || '.', '.local/share/Steam/userdata', String(accountId), 'config', 'localconfig.vdf');
+    let options = '';
+    try {
+        const match = /"LaunchOptions"\s+"((?:[^"\\]|\\.)*)"/i.exec(fs.readFileSync(localconfig, 'utf8'));
+        options = match ? match[1].replace(/\\(.)/g, (_, char) => (char === 'n' ? '\n' : char === 't' ? '\t' : char)) : '';
+    } catch {
+    }
+    if (!options.includes('%command%')) {
+        say(`${stamp()} fake steam: no TF2 launch options with %command% in ${localconfig}`);
+        return;
+    }
+    const installed = path.join(process.env.HOME || '.', '.local/share/Steam/steamapps/common/Team Fortress 2/tf_linux64');
+    say(`${stamp()} fake steam: starting app 440 with its launch options`);
+    game = spawn('sh', ['-c', options.replace('%command%', `'${installed}'`).replace(/\bLD_PRELOAD=/g, 'CATPANEL_FAKE_PRELOAD=')], { stdio: 'inherit' });
+    game.on('exit', (code, signal) => {
+        say(`${stamp()} fake steam: app 440 exited (code ${code}, signal ${signal})`);
+        game = null;
+    });
+}, 200);
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(signal, () => {
         say(`${stamp()} Shutdown requested (${signal})`, 'console_log.txt');

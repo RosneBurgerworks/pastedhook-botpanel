@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { bashDoubleQuoteEscape, shellWord, splitOptions } from './shell.js';
+import { parseVdf, setVdfPath, stringifyVdf } from './vdf.js';
+import { realInside } from './steam.js';
 import { jailPath } from './jail.js';
 
 export const GAME_LIBRARY_PATH = './bin:./bin/linux64:./tf/bin:./tf/bin/linux64:./platform:./platform/bin:./platform/bin/linux64:.';
@@ -164,7 +166,7 @@ export function tf2Environment(config, context) {
 }
 
 export function tf2Script(config, context) {
-    const coreDumps = config.game.core_dumps ? 'ulimit -c unlimited; ' : '';
+    const coreDumps = config.game.core_dumps || config.game.gdb_crash_reports ? 'ulimit -c unlimited; ' : '';
     const command = [shellWord(config.game.binary), ...tf2Args(config.game, context.botId, { consoleLog: context.consoleLog }).map(shellWord)];
     return `${coreDumps}cd "${bashDoubleQuoteEscape(context.gamePath)}" && ${[...tf2Environment(config, context), ...command].join(' ')}`;
 }
@@ -254,4 +256,68 @@ export async function checkGameLibraries(config, { dir = config.game.tf2_path, r
     }
     const missing = missingLibraries(output.stdout);
     return missing.length ? { ok: false, missing, files } : { ok: true, files };
+}
+
+export const TF2_APP_ID = '440';
+const LOCALCONFIG_BASE = Object.freeze(['UserLocalConfigStore', 'Software', 'Valve', 'Steam']);
+
+export function steamLaunchOptions(config, context) {
+    return `bash -c '${tf2Script(config, context).replace(/'/g, "'\\''")}' catpanel-tf2 %command%`;
+}
+
+export function withTf2LaunchOptions(root, launchOptions) {
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'apps', TF2_APP_ID, 'LaunchOptions'], launchOptions);
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'apps', TF2_APP_ID, 'OverlayAppEnable'], '0');
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'EnableGameOverlay'], '0');
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'StartupOverlayEnable'], '0');
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'GameRecordingEnable'], '0');
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'GameRecording', 'EnableRecording'], '0');
+    setVdfPath(root, [...LOCALCONFIG_BASE, 'GameRecording', 'BackgroundRecordEnabled'], '0');
+    return root;
+}
+
+export function localConfigFiles(steamRoot, steamid32) {
+    const userdata = path.join(steamRoot, 'userdata');
+    const files = new Set();
+    if (/^[1-9][0-9]{0,9}$/.test(String(steamid32 ?? '')))
+        files.add(path.join(userdata, String(steamid32), 'config', 'localconfig.vdf'));
+    try {
+        for (const entry of fs.readdirSync(userdata)) {
+            if (/^[1-9][0-9]{0,9}$/.test(entry))
+                files.add(path.join(userdata, entry, 'config', 'localconfig.vdf'));
+        }
+    } catch {
+    }
+    return [...files];
+}
+
+export function writeTf2LaunchOptions(steamRoot, steamid32, launchOptions, roots) {
+    const written = [];
+    const problems = [];
+    for (const file of localConfigFiles(steamRoot, steamid32)) {
+        const dir = path.dirname(file);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        if (!realInside(dir, roots)) {
+            problems.push(`${dir} is outside the bot's own directories; left alone`);
+            continue;
+        }
+        let root = { UserLocalConfigStore: {} };
+        if (fs.existsSync(file)) {
+            try {
+                root = parseVdf(fs.readFileSync(file, 'utf8'));
+            } catch (error) {
+                problems.push(`${file} could not be read as VDF (${error.message}); left alone`);
+                continue;
+            }
+        }
+        const temporary = `${file}.catpanel.tmp`;
+        fs.writeFileSync(temporary, stringifyVdf(withTf2LaunchOptions(root, launchOptions)), { mode: 0o600 });
+        fs.renameSync(temporary, file);
+        written.push(file);
+    }
+    return { written, problems };
+}
+
+export function applaunchScript({ launcher, display, xauthority = '' }) {
+    return `DISPLAY=${shellWord(display)} XAUTHORITY="${bashDoubleQuoteEscape(xauthority)}" PULSE_SERVER="unix:/tmp/pulse.sock" "${bashDoubleQuoteEscape(launcher)}" -applaunch ${TF2_APP_ID}`;
 }

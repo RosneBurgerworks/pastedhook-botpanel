@@ -1,5 +1,5 @@
 import * as api from './api.js';
-import { CONFIRM_EXEC_ALL, CONFIRM_RESTART_ALL, CONFIRM_STOP_ALL, botRows, changedSettings, confirmed, logLine, parseBotSelection, selectionText, settingInputValue, settingText, summaryText } from './view.js';
+import { CONFIRM_EXEC_ALL, CONFIRM_RESTART_ALL, CONFIRM_STOP_ALL, botRows, changedSettings, confirmed, crashText, logLine, parseBotSelection, selectionText, settingInputValue, settingText, summaryText } from './view.js';
 
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -51,7 +51,7 @@ async function guarded(action, done) {
 }
 
 const rowNodes = new Map();
-const COLUMNS = 20;
+const COLUMNS = 21;
 
 function setText(node, text) {
     if (node.textContent !== text)
@@ -79,7 +79,7 @@ function ensureRow(name) {
 
 function updateRow(entry, row) {
     const values = [row.bot, row.label, row.for, row.reason, row.starts, row.failures, row.display, row.pids,
-        row.ipc.id, row.ipc.name, row.ipc.friendid, row.ipc.beat, row.ipc.server, row.ipc.map, row.ipc.team, row.ipc.cls, row.ipc.health, row.ipc.score, row.generation, row.ban];
+        row.ipc.id, row.ipc.name, row.ipc.friendid, row.ipc.beat, row.ipc.server, row.ipc.map, row.ipc.team, row.ipc.cls, row.ipc.health, row.ipc.score, row.generation, row.ban, row.metrics];
     values.forEach((value, index) => setText(entry.cells[index], value));
     if (entry.cells[1].className !== row.stateClass)
         entry.cells[1].className = row.stateClass;
@@ -88,6 +88,7 @@ function updateRow(entry, row) {
     if (entry.cells[19].className !== row.banClass)
         entry.cells[19].className = row.banClass;
     entry.cells[19].title = row.banTitle;
+    entry.cells[20].title = row.metricsTitle;
     entry.buttons.start.disabled = !row.actions.start;
     entry.buttons.restart.disabled = !row.actions.restart;
     entry.buttons.stop.disabled = !row.actions.stop;
@@ -106,8 +107,25 @@ function startResult(result, verb) {
     say(parts.join('; ') || 'nothing to start', skipped.length ? 'error' : 'info');
 }
 
+function renderExtras(extras) {
+    const discord = extras.discord;
+    $('discord-state').textContent = discord.error ? discord.error : discord.set ? `set (webhook ${discord.webhook_id}); chat from ${discord.chat_bots.join(', ') || 'no bot'}` : 'not set';
+    const key = extras.steam_api_key;
+    $('steamkey-state').textContent = key.error ? key.error : key.set ? `set; the ban tracker is ${extras.ban_tracker.enabled ? 'on' : 'off'}` : `not set: the ban tracker reads public profile pages (it is ${extras.ban_tracker.enabled ? 'on' : 'off'})`;
+}
+
+async function loadExtras() {
+    const extras = await guarded(() => api.getExtras());
+    if (extras)
+        renderExtras(extras);
+}
+
 function render() {
     $('summary').textContent = summaryText(state);
+    if (selected) {
+        const row = botRows(state, Date.now()).find((entry) => entry.bot === selected);
+        $('detail-generation').textContent = row ? row.generation : '-';
+    }
     if (document.activeElement !== $('bot-count'))
         $('bot-count').value = String(state.bot_count ?? 0);
     const rows = botRows(state, Date.now());
@@ -134,9 +152,34 @@ function render() {
         $('exec-cmd').disabled = $('exec-send').disabled = !current.actions.exec;
 }
 
+async function refreshCrashes() {
+    if (!selected)
+        return;
+    const data = await guarded(() => api.getCrashes(selected));
+    if (!data || data.bot !== selected)
+        return;
+    const list = $('crashes');
+    const signature = data.crashes.map((crash) => crash.id + crash.files.length).join(',');
+    if (list.dataset.signature === signature)
+        return;
+    list.dataset.signature = signature;
+    $('crashes-empty').hidden = data.crashes.length > 0;
+    list.replaceChildren(...data.crashes.slice(0, 20).map((crash) => el('li', {}, el('button', { type: 'button', class: 'link', text: crashText(crash), onclick: () => showCrash(selected, crash.id) }))));
+}
+
+async function showCrash(name, id) {
+    const data = await guarded(() => api.getCrash(name, id));
+    if (!data)
+        return;
+    const file = ['gdb.txt', 'cathook.log', 'game.log', 'steam.log'].find((candidate) => data.text[candidate]);
+    $('crash-text').textContent = file ? `${data.path}/${file}\n\n${data.text[file]}` : data.path;
+    $('crash-text').hidden = false;
+}
+
 async function refreshLog() {
     if (!selected)
         return;
+    refreshCrashes();
     const data = await guarded(() => api.getLog(selected, 200));
     if (!data || data.bot !== selected)
         return;
@@ -158,6 +201,9 @@ function openDetail(name) {
     $('detail').hidden = false;
     $('log').replaceChildren();
     delete $('log').dataset.signature;
+    $('crashes').replaceChildren();
+    delete $('crashes').dataset.signature;
+    $('crash-text').hidden = true;
     render();
     refreshLog();
 }
@@ -354,6 +400,45 @@ function wire() {
         }
     });
     $('detail-close').addEventListener('click', closeDetail);
+    $('extras').addEventListener('toggle', () => {
+        if ($('extras').open)
+            loadExtras();
+    });
+    $('discord-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const extras = await guarded(() => api.saveDiscord($('discord-url').value), 'Discord webhook saved; bots get it at their next start');
+        if (extras) {
+            $('discord-url').value = '';
+            renderExtras(extras);
+        }
+    });
+    $('discord-clear').addEventListener('click', async () => {
+        const extras = await guarded(() => api.clearDiscord(), 'Discord webhook removed');
+        if (extras)
+            renderExtras(extras);
+    });
+    $('steamkey-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const extras = await guarded(() => api.saveSteamKey($('steam-key').value), 'Steam Web API key saved');
+        if (extras) {
+            $('steam-key').value = '';
+            renderExtras(extras);
+        }
+    });
+    $('steamkey-clear').addEventListener('click', async () => {
+        const extras = await guarded(() => api.clearSteamKey(), 'Steam Web API key removed');
+        if (extras)
+            renderExtras(extras);
+    });
+    for (const [id, generation] of [['generation-next', 'next'], ['generation-reset', 0]]) {
+        $(id).addEventListener('click', async () => {
+            if (!selected)
+                return;
+            const result = await guarded(() => api.setGeneration(selected, generation));
+            if (result)
+                say(`${result.bot}: accounts generation ${result.previous} -> ${result.generation}; ${result.note}`, result.has_line ? undefined : 'error');
+        });
+    }
     $('settings').addEventListener('toggle', () => {
         if ($('settings').open)
             loadSettings();

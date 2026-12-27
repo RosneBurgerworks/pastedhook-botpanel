@@ -17,7 +17,7 @@ export function policyFromConfig(config) {
         killGraceMs: config.bots.kill_grace_seconds * 1000,
         steamStartupMs: config.steam.startup_hard_timeout_seconds * 1000,
         steamAssumeReadyMs: config.steam.assume_ready_seconds * 1000,
-        gameDelayMs: config.steam.client_initialized_game_delay_seconds * 1000,
+        gameDelayMs: Math.max(config.steam.client_initialized_game_delay_seconds, config.steam.logged_in_game_delay_seconds) * 1000,
         gameReadyMs: config.ipc.timeout_seconds * 1000,
         steamLoginMs: config.steam.login_timeout_seconds * 1000,
         steamLoginUiMs: config.steam.login_ui_timeout_seconds * 1000,

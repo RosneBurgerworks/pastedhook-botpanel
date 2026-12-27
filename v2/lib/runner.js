@@ -1,11 +1,15 @@
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Supervisor, policyFromConfig, describeState } from './supervisor.js';
 import { accountFor, generationOf, noAccountText } from './generations.js';
 import { readWebhook, discordLines, relaysChat, webhookMasks } from './discord.js';
 import { maskText } from './secrets.js';
+import { capText, pruneBundles, queueGdbReport, tailLines, writeBundle } from './crash.js';
+import { findInTree, parseProcStat, readFullProcTable } from './metrics.js';
+import { applaunchScript, steamLaunchOptions, writeTf2LaunchOptions } from './game.js';
+import { bashDoubleQuoteEscape } from './shell.js';
 import { prepareBotHome, tf2InstallReady } from './home.js';
 import { resolveUplink } from './network.js';
 import { steamSessionCommand, steamResetCommand, gameJoinCommand, jailPath, assertNoSecretInArgv } from './jail.js';
@@ -13,7 +17,7 @@ import { steamSessionSpec, steamPreloadValue, txtmodeLibraryCandidates, createSt
 import { tf2Script, tf2Preload, gameLaunchPath, resolveCathookLibrary, cathookLibraryCandidates, stagePreload, lineBufferLibrary, LINE_BUFFER_CANDIDATES, GAME_STARTUP_FATAL_PATTERNS, LIBRARY_CHECK_FILES, checkGameLibraries } from './game.js';
 import { createRawLog } from './log.js';
 import { tailFiles } from './tail.js';
-import { botName } from './paths.js';
+import { botName, expandHome } from './paths.js';
 import { ipcPolicy, summarizePeer, trackIpc, readProcTable } from './ipc.js';
 import { RECORD_VERSION, processAlive, processStart, readRecord, recordPath, spoolPath, writeRecord } from './records.js';
 
@@ -70,6 +74,15 @@ export class BotRunner extends EventEmitter {
         this.account = null;
         this.accountInfo = null;
         this.webhook = null;
+        this.killed = { steam: false, game: false };
+        this.gameHostPid = null;
+        this.gameSpawnedAt = null;
+        this.gameBinaryPath = null;
+        this.gameArgv = null;
+        this.steamArgv = null;
+        this.metrics = null;
+        this.lastCrash = null;
+        this.findTimer = null;
         this.uplink = null;
         this.consoleTailer = null;
         this.stagedPreload = null;
@@ -139,6 +152,8 @@ export class BotRunner extends EventEmitter {
             ipc: summarizePeer(this.ipcPeer),
             home: this.home?.home ?? null,
             account: this.accountView(),
+            metrics: this.metrics,
+            last_crash: this.lastCrash,
             logs: { structured: this.logger.file, steam: this.raw.steam.file, game: this.raw.game.file }
         };
     }
@@ -496,6 +511,8 @@ export class BotRunner extends EventEmitter {
         const command = steamSessionCommand(spec);
         assertNoSecretInArgv(command.argv, this.account.password());
         this.logger.debug('steam argv', { argv: command.argv });
+        this.killed.steam = false;
+        this.steamArgv = command.argv;
         if (this.config.steam.clear_logs) {
             const cleared = clearSteamLogs(this.home.steamRoot, this.ownRoots());
             if (cleared.skipped)
@@ -518,7 +535,7 @@ export class BotRunner extends EventEmitter {
             if (this.children.steam === child)
                 this.children.steam = null;
             this.logger.info(`Steam session exited`, { pid: child.pid, code, signal });
-            this.dispatch({ type: 'steam_exited', code, signal, attempt });
+            this.afterExit('steam', { code, signal, attempt, pid: child.pid });
         });
         this.logger.info(`spawned Steam session`, { pid: child.pid, display, netns: spec.netns });
         this.ipcInjected = this.config.jail.private_dev ? null : attempt;
@@ -571,7 +588,11 @@ export class BotRunner extends EventEmitter {
         const lineBuffer = lineBufferLibrary(this.config);
         if (this.config.game.line_buffered && !lineBuffer)
             this.logger.warn(`game.line_buffered: no libstdbuf.so (${this.config.game.line_buffer_library ?? LINE_BUFFER_CANDIDATES.join(', ')}); TF2 output reaches the log in 4 KiB blocks`);
-        const script = tf2Script(this.config, {
+        this.killed.game = false;
+        this.gameHostPid = null;
+        this.gameSpawnedAt = this.now();
+        this.gameBinaryPath = path.resolve(launch.host, this.config.game.binary);
+        const context = {
             botId: this.botId,
             name: this.name,
             gamePath: launch.jail,
@@ -583,9 +604,13 @@ export class BotRunner extends EventEmitter {
             display: this.display,
             xauthority: '',
             lavapipePresent: fs.existsSync(this.config.game.lavapipe_icd)
-        });
+        };
+        if (this.config.game.launch_mode === 'steam')
+            return this.spawnGameViaSteam(steamid32, attempt, { context, consoleFile, library, staged, launch });
+        const script = tf2Script(this.config, context);
         const command = gameJoinCommand({ firejail: this.config.jail.firejail, jailName: this.name, script });
         assertNoSecretInArgv(command.argv, this.account.password());
+        this.gameArgv = command.argv;
         this.logger.debug('game argv', { argv: command.argv, library, staged: staged.path, swept: staged.swept });
         let fatal = null;
         const { child, tail } = this.spawnLogged('game', command, this.baseEnv(), (line) => {
@@ -603,13 +628,14 @@ export class BotRunner extends EventEmitter {
             tail.stop();
             if (this.tails.game === tail)
                 this.tails.game = null;
+            const peer = this.ipcPeer;
             if (this.children.game === child) {
                 this.children.game = null;
                 this.gameKey = null;
                 this.ipcPeer = null;
             }
             this.logger.info(`TF2 exited`, { pid: child.pid, code, signal, fatal });
-            this.dispatch({ type: 'game_exited', code, signal, attempt });
+            this.afterExit('game', { code, signal, attempt, pid: child.pid, peer, fatal });
         });
         this.logger.info(`spawned TF2`, { pid: child.pid, library, preload: staged.path, game_path: launch.host });
         this.dispatch({ type: 'game_spawned', pid: child.pid, attempt });
@@ -620,18 +646,166 @@ export class BotRunner extends EventEmitter {
         const child = this.children[processName];
         if (!child?.pid)
             return;
+        this.killed[processName] = true;
+        let group = true;
+        if (child.viaSteam || child.adopted) {
+            try {
+                group = parseProcStat(fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8'))?.pgrp === child.pid;
+            } catch {
+                group = false;
+            }
+        }
         try {
-            process.kill(-child.pid, signal);
-            this.logger.info(`sent ${signal} to ${processName} process group ${child.pid}`);
+            if (group) {
+                process.kill(-child.pid, signal);
+                this.logger.info(`sent ${signal} to ${processName} process group ${child.pid}`);
+            } else {
+                const table = readFullProcTable();
+                const pids = table.has(child.pid) ? processTree(table, child.pid) : [child.pid];
+                for (const pid of pids.reverse()) {
+                    try {
+                        process.kill(pid, signal);
+                    } catch (error) {
+                        if (error.code !== 'ESRCH')
+                            throw error;
+                    }
+                }
+                this.logger.info(`sent ${signal} to ${processName} ${child.pid} and its ${pids.length - 1} child process(es)`);
+            }
         } catch (error) {
             if (error.code !== 'ESRCH')
                 this.logger.error(`kill ${processName} failed: ${error.message}`);
         }
     }
 
+    afterExit(kind, { code = null, signal = null, attempt, pid = null, peer = null, fatal = null, unknown = false }) {
+        const event = { type: `${kind}_exited`, code, signal, attempt };
+        const crashed = !this.killed[kind] && (unknown || signal !== null || (code !== null && code !== 0));
+        if (!crashed || !this.config.crash.enabled || this.detached) {
+            this.dispatch(event);
+            return;
+        }
+        this.captureCrash(kind, { code, signal, attempt, pid, peer, fatal, unknown })
+            .catch((error) => this.logger.warn(`crash bundle for ${kind === 'game' ? 'TF2' : 'Steam'} not written: ${error.message}`))
+            .finally(() => this.dispatch(event));
+    }
+
+    copyCathookLog() {
+        const dir = this.config.game.cathook_log_dir.replace(/\/+$/, '');
+        const script = `f=$(ls -t "${bashDoubleQuoteEscape(dir)}/"cathook-*.log 2>/dev/null | head -n 1); [ -n "$f" ] && tail -c 4194304 "$f"`;
+        const command = gameJoinCommand({ firejail: this.config.jail.firejail, jailName: this.name, script });
+        return new Promise((resolve) => {
+            execFile(command.argv[0], command.argv.slice(1), { encoding: 'utf8', timeout: 10000, maxBuffer: 4325376, env: this.baseEnv() }, (error, stdout) => resolve(stdout ? stdout : null));
+        });
+    }
+
+    async captureCrash(kind, { code, signal, attempt, pid, peer, fatal, unknown }) {
+        const at = this.now();
+        const cathook = kind === 'game' ? await this.copyCathookLog() : null;
+        const lines = this.config.crash.log_lines;
+        const summary = {
+            bot: this.name,
+            kind,
+            at,
+            code,
+            signal,
+            exit_known: !unknown,
+            state: this.state.name,
+            attempt,
+            failures_in_window: describeState(this.state, at).failures_in_window ?? null,
+            launch_mode: this.config.game.launch_mode,
+            pid,
+            game_pid: kind === 'game' ? this.gameHostPid : null,
+            game_started_at: kind === 'game' && this.gameSpawnedAt ? new Date(this.gameSpawnedAt).toISOString() : null,
+            fatal_line: fatal ? this.maskSecrets(fatal) : null,
+            ipc: peer ? summarizePeer(peer) : null,
+            account: this.accountView(),
+            argv: (kind === 'game' ? this.gameArgv : this.steamArgv)?.map((arg) => this.maskSecrets(String(arg))) ?? null
+        };
+        const bundle = writeBundle(this.config, this.name, summary, {
+            'game.log': tailLines(this.raw.game.file, lines),
+            'steam.log': tailLines(this.raw.steam.file, lines),
+            'cathook.log': cathook ? this.maskSecrets(capText(cathook)) : null
+        });
+        this.lastCrash = { id: bundle.id, kind, at: new Date(at).toISOString(), code, signal };
+        this.logger.warn(`${kind === 'game' ? 'TF2' : 'Steam'} ended unexpectedly (${unknown ? 'exit status unknown' : `code ${code}, signal ${signal}`}); crash bundle ${bundle.dir}${cathook ? ' with the cathook log' : ''}`, { crash: bundle.id });
+        pruneBundles(this.config, this.name);
+        if (kind === 'game' && this.config.game.gdb_crash_reports) {
+            let binary = this.gameBinaryPath;
+            try {
+                binary = fs.realpathSync(binary);
+            } catch {
+            }
+            queueGdbReport({ dir: bundle.dir, pid: summary.game_pid, since: this.gameSpawnedAt ?? at - 600000, binary, keepCore: this.config.game.core_dumps }, (result) => {
+                if (result?.error)
+                    this.logger.warn(`gdb crash report failed: ${result.error}`);
+                else
+                    this.logger.info(`gdb crash report written to ${path.join(bundle.dir, 'gdb.txt')}${result?.core ? ', with the core' : ''}`);
+            });
+        }
+        return bundle;
+    }
+
+    spawnGameViaSteam(steamid32, attempt, { context, consoleFile, library, staged, launch }) {
+        const options = steamLaunchOptions(this.config, context);
+        const written = writeTf2LaunchOptions(this.home.steamRoot, steamid32, options, this.ownRoots());
+        for (const problem of written.problems)
+            this.logger.warn(problem);
+        if (!written.written.length)
+            throw new Error(`no Steam userdata in ${path.join(this.home.steamRoot, 'userdata')} to hold TF2's launch options`);
+        const launcher = expandHome(this.config.steam.launcher, this.jailHome());
+        const command = gameJoinCommand({ firejail: this.config.jail.firejail, jailName: this.name, script: applaunchScript({ launcher, display: this.display }) });
+        assertNoSecretInArgv(command.argv, this.account.password());
+        this.gameArgv = [...command.argv, `launch options: ${options}`];
+        this.logger.debug('steam -applaunch argv', { argv: command.argv, library, staged: staged.path, localconfig: written.written });
+        const { child, tail } = this.spawnLogged('game', command, this.baseEnv(), () => {});
+        this.tails.game = tail;
+        this.gameAttempt = attempt;
+        this.consoleTailer?.stop();
+        this.consoleTailer = consoleFile ? tailFiles([consoleFile], (line) => this.raw.game.write(`console: ${this.maskSecrets(line)}\n`), { intervalMs: 250, fromStart: true }) : null;
+        child.on('error', (error) => this.logger.error(`steam -applaunch spawn error: ${error.message}`));
+        child.on('exit', (code, signal) => this.logger.info('steam -applaunch 440 returned', { pid: child.pid, code, signal }));
+        this.logger.info(`asked Steam to start TF2 (launch options in ${written.written.length} localconfig.vdf)`, { library, preload: staged.path, game_path: launch.host });
+        const deadline = this.now() + this.config.game.steam_launch_timeout_seconds * 1000;
+        clearInterval(this.findTimer);
+        this.findTimer = setInterval(() => {
+            if (this.state.attempt !== attempt || this.state.name !== 'game_starting' || this.children.game) {
+                clearInterval(this.findTimer);
+                this.findTimer = null;
+                return;
+            }
+            let found = null;
+            try {
+                found = findInTree(readFullProcTable(), this.children.steam?.pid, 'tf_linux64');
+            } catch {
+            }
+            if (found) {
+                clearInterval(this.findTimer);
+                this.findTimer = null;
+                this.children.game = { pid: found.pid, start: found.starttime, adopted: true, viaSteam: true };
+                this.gameKey = `${attempt}:${found.pid}`;
+                this.gameHostPid = found.pid;
+                this.logger.info('Steam started TF2', { pid: found.pid });
+                this.dispatch({ type: 'game_spawned', pid: found.pid, attempt });
+                this.watchAdopted();
+                this.saveRecord();
+            } else if (this.now() > deadline) {
+                clearInterval(this.findTimer);
+                this.findTimer = null;
+                const error = `Steam did not start tf_linux64 within ${this.config.game.steam_launch_timeout_seconds} s of -applaunch 440`;
+                this.logger.error(`game_spawn_failed: ${error}`);
+                this.dispatch({ type: 'game_spawn_failed', error, attempt });
+            }
+        }, 1000);
+        this.findTimer.unref?.();
+    }
+
     async release() {
         clearInterval(this.adoptWatch);
         this.adoptWatch = null;
+        clearInterval(this.findTimer);
+        this.findTimer = null;
+        this.metrics = null;
         for (const kind of ['steam', 'game']) {
             this.tails[kind]?.stop();
             this.tails[kind] = null;
@@ -835,8 +1009,8 @@ export class BotRunner extends EventEmitter {
                 this.consoleTailer?.stop();
                 this.consoleTailer = null;
             }
-            this.logger.info(`adopted ${kind === 'steam' ? 'Steam session' : 'TF2'} exited`, { pid: child.pid });
-            this.dispatch({ type: `${kind}_exited`, code: null, signal: null, attempt: this.state.attempt });
+            this.logger.info(`${child.viaSteam ? 'Steam-started' : 'adopted'} ${kind === 'steam' ? 'Steam session' : 'TF2'} exited`, { pid: child.pid });
+            this.afterExit(kind, { attempt: this.state.attempt, pid: child.pid, unknown: true });
         }
         if (!alive) {
             clearInterval(this.adoptWatch);
@@ -854,6 +1028,8 @@ export class BotRunner extends EventEmitter {
         const before = this.ipcTrack;
         const { track, ready, lost } = trackIpc(this.ipcTrack, { now, gameKey, peer: this.ipcPeer, policy: this.ipcPolicy });
         this.ipcTrack = track;
+        if (peer?.host_pid && gameKey)
+            this.gameHostPid = peer.host_pid;
         if (peer && gameKey && (!before || before.gameKey !== gameKey || !before.readyAt))
             this.logger.info(`IPC peer ${peer.id} matched`, { pid: peer.host_pid, name: peer.name, friendid: peer.friendid });
         if (ready)
@@ -872,6 +1048,7 @@ export class BotRunner extends EventEmitter {
     close() {
         this.clearTimers();
         clearInterval(this.adoptWatch);
+        clearInterval(this.findTimer);
         this.raw.steam.close();
         this.raw.game.close();
         this.logger.close();

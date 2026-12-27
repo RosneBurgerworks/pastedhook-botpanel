@@ -10,7 +10,11 @@ import { createWeb, staticRoutes } from './web.js';
 import { readTail } from './log.js';
 import { IpcError, prepareCommand } from './ipc.js';
 import { readAccounts } from './accounts.js';
-import { accountFor, noAccountText } from './generations.js';
+import { accountFor, generationOf, noAccountText, parseGeneration, setGeneration, MAX_GENERATION } from './generations.js';
+import { readWebhook, validWebhook, webhookId } from './discord.js';
+import { API_KEY_PATTERN, readApiKey } from './bans.js';
+import { removeSecretFile, writeSecretFile } from './secrets.js';
+import { listBundles, readBundle, tailLines } from './crash.js';
 import { updateConfigFile } from './config.js';
 import { applySettings, describeSettings, settingsText } from './settings.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection, selectionText } from '../web/view.js';
@@ -103,6 +107,88 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         } catch {
             return 0;
         }
+    }
+
+    function extrasView() {
+        const webhook = readWebhook(config);
+        let key;
+        try {
+            key = readApiKey(config);
+        } catch (error) {
+            key = { key: null, error: error.message };
+        }
+        return { body: {
+            discord: { set: Boolean(webhook.url), webhook_id: webhook.url ? webhookId(webhook.url) : null, error: webhook.error, chat_bots: config.discord.chat_bots.map((id) => `b${id}`) },
+            steam_api_key: { set: Boolean(key.key), error: key.error },
+            ban_tracker: { enabled: config.ban_tracker.enabled }
+        } };
+    }
+
+    function setDiscord(body) {
+        const url = String(body?.url ?? '').trim();
+        if (!validWebhook(url))
+            return { status: 400, body: { error: 'not a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)' } };
+        writeSecretFile(config.discord.webhook_file, url);
+        system.log.info(`Discord webhook ${webhookId(url)} saved over the API; bots get it at their next start`);
+        return extrasView();
+    }
+
+    function setSteamKey(body) {
+        const key = String(body?.key ?? '').trim();
+        if (!API_KEY_PATTERN.test(key))
+            return { status: 400, body: { error: 'a Steam Web API key is 32 hexadecimal characters' } };
+        writeSecretFile(config.ban_tracker.api_key_file, key);
+        system.log.info('Steam Web API key saved over the API');
+        return extrasView();
+    }
+
+    function clearSecret(which) {
+        const file = which === 'discord' ? config.discord.webhook_file : config.ban_tracker.api_key_file;
+        const removed = removeSecretFile(file);
+        system.log.info(`${which === 'discord' ? 'Discord webhook' : 'Steam Web API key'} ${removed ? 'removed' : 'was not set'} (over the API)`);
+        return extrasView();
+    }
+
+    function changeGeneration(name, body) {
+        const botId = parseBot(name);
+        if (!botId)
+            return { status: 400, body: { error: `invalid bot ${name}` } };
+        let current;
+        try {
+            current = generationOf(config, botId);
+        } catch (error) {
+            return { status: 409, body: { error: error.message } };
+        }
+        const generation = parseGeneration(String(body?.generation ?? ''), current);
+        if (generation === null || generation > MAX_GENERATION)
+            return { status: 400, body: { error: `generation must be 0 to ${MAX_GENERATION}, or next` } };
+        const result = setGeneration(config, botId, generation, { reason: 'set over the API', by: 'api' });
+        const found = accountFor(config, botId, generation);
+        system.log.info(`b${botId}: accounts generation ${result.previous} -> ${generation} over the API`);
+        return { body: { bot: `b${botId}`, generation, previous: result.previous, file: path.basename(found.file), has_line: Boolean(found.account), note: found.account ? `b${botId} reads ${path.basename(found.file)} line ${botId} from its next start` : noAccountText(botId, found) } };
+    }
+
+    function crashList(name) {
+        const botId = parseBot(name);
+        if (!botId)
+            return { status: 400, body: { error: `invalid bot ${name}` } };
+        return { body: { bot: `b${botId}`, crashes: listBundles(config, `b${botId}`).map(({ dir, ...bundle }) => bundle) } };
+    }
+
+    function crashBundle(name, id) {
+        const botId = parseBot(name);
+        if (!botId)
+            return { status: 400, body: { error: `invalid bot ${name}` } };
+        const bundle = readBundle(config, `b${botId}`, id);
+        if (!bundle)
+            return { status: 404, body: { error: `no crash bundle ${id} for b${botId}` } };
+        const text = {};
+        for (const file of ['gdb.txt', 'game.log', 'steam.log', 'cathook.log']) {
+            if (bundle.files.some((entry) => entry.name === file))
+                text[file] = tailLines(path.join(bundle.dir, file), 200);
+        }
+        const { dir, ...rest } = bundle;
+        return { body: { ...rest, path: dir, text } };
     }
 
     function missingAccount(botId) {
@@ -280,6 +366,14 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         { method: 'POST', path: /^\/api\/ipc\/exec$/, access: 'user', handler: (ctx) => ipcExec(ctx.body) },
         { method: 'POST', path: /^\/api\/ipc\/exec_all$/, access: 'user', handler: (ctx) => ctx.body.confirm === 'exec-all' ? ipcSend(-1, ctx.body.cmd, 'exec_all') : { status: 400, body: { error: 'exec_all needs confirm: "exec-all"' } } },
         { method: 'GET', path: /^\/api\/bot\/([^/]+)\/log$/, access: 'user', handler: (ctx) => botLog(ctx.match[1], ctx.url.searchParams.get('lines')) },
+        { method: 'GET', path: /^\/api\/bot\/([^/]+)\/crashes$/, access: 'user', handler: (ctx) => crashList(ctx.match[1]) },
+        { method: 'POST', path: /^\/api\/bot\/([^/]+)\/generation$/, access: 'user', handler: (ctx) => changeGeneration(ctx.match[1], ctx.body) },
+        { method: 'GET', path: /^\/api\/extras$/, access: 'user', handler: () => extrasView() },
+        { method: 'POST', path: /^\/api\/extras\/discord$/, access: 'user', handler: (ctx) => setDiscord(ctx.body) },
+        { method: 'POST', path: /^\/api\/extras\/discord\/clear$/, access: 'user', handler: () => clearSecret('discord') },
+        { method: 'POST', path: /^\/api\/extras\/steam-key$/, access: 'user', handler: (ctx) => setSteamKey(ctx.body) },
+        { method: 'POST', path: /^\/api\/extras\/steam-key\/clear$/, access: 'user', handler: () => clearSecret('steam-key') },
+        { method: 'GET', path: /^\/api\/bot\/([^/]+)\/crashes\/([^/]+)$/, access: 'user', handler: (ctx) => crashBundle(ctx.match[1], ctx.match[2]) },
         { method: 'POST', path: /^\/api\/bots\/stop_all$/, access: 'user', handler: (ctx) => stopAll(ctx.body) },
         { method: 'GET', path: /^\/api\/bots\/count$/, access: 'user', handler: () => ({ body: { count: botCount, accounts: accountCount() } }) },
         { method: 'POST', path: /^\/api\/bots\/count$/, access: 'user', handler: (ctx) => setBotCount(ctx.body) },

@@ -8,6 +8,7 @@ import { botName } from './paths.js';
 import { IpcServer, matchPeers, readNspids, readProcTable } from './ipc.js';
 import { recordedBots } from './records.js';
 import { BanTracker } from './bans.js';
+import { MetricsSampler, readFullProcTable } from './metrics.js';
 import { accountFor, generationOf, noAccountText, setGeneration } from './generations.js';
 
 const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
@@ -95,6 +96,23 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
     });
     bans.start();
 
+    const sampler = new MetricsSampler();
+    function sampleMetrics() {
+        const active = [...runners.values()].filter((bot) => bot.processRoots().length);
+        if (!active.length)
+            return;
+        let table;
+        try {
+            table = readFullProcTable();
+        } catch {
+            return;
+        }
+        for (const bot of active)
+            bot.metrics = sampler.measure(table, bot.botId, { steam: bot.children.steam?.pid ?? null, game: bot.children.game?.pid ?? null });
+    }
+    const metricsTimer = current.metrics.interval_seconds > 0 ? setInterval(sampleMetrics, current.metrics.interval_seconds * 1000) : null;
+    metricsTimer?.unref?.();
+
     function runner(botId) {
         if (!Number.isSafeInteger(botId) || botId < 1 || botId > 200)
             throw new Error(`invalid bot id ${botId}`);
@@ -121,6 +139,7 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
 
     async function close(timeoutMs = 30000, { keepBots = false } = {}) {
         bans.close();
+        clearInterval(metricsTimer);
         const kept = keepBots ? [...runners.values()].filter((bot) => bot.detach()) : [];
         await stopAll(timeoutMs);
         scheduler.close();
@@ -183,5 +202,5 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
             bot.applyConfig(next);
     }
 
-    return { get config() { return current; }, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc, applyConfig, adoptRecorded, bans, advanceGeneration };
+    return { get config() { return current; }, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc, applyConfig, adoptRecorded, bans, advanceGeneration, sampleMetrics };
 }

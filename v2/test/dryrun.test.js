@@ -9,6 +9,8 @@ import { createBotSystem } from '../lib/system.js';
 import { pidAlive } from '../lib/display.js';
 import { buildIpcd } from './helpers/ipc.js';
 import { generationFile, generationOf } from '../lib/generations.js';
+import { listBundles } from '../lib/crash.js';
+import { parseVdf } from '../lib/vdf.js';
 import { tf2OverlayPath } from '../lib/game.js';
 
 buildIpcd();
@@ -367,6 +369,78 @@ test('a confirmed ban moves a fake bot to its next accounts generation: it resta
         const everything = [bot.logger.file, bot.raw.steam.file, bot.raw.game.file, bots.log.file].map((file) => fs.readFileSync(file, 'utf8')).join('\n');
         for (const secret of ['made-up-dry-run-token', 'made-up-second-password', 'dryrun_second_account'])
             assert.ok(!everything.includes(secret), `${secret} is not logged`);
+    } finally {
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('a TF2 crash writes a crash bundle: exit, masked command line, log tails and the cathook log copied out of the jail; a requested stop writes none', async () => {
+    const baseDir = tmp();
+    const bots = system(baseDir, { extraEnv: { CATPANEL_FAKE_GAME_CRASH_AFTER_MS: '2600' }, overrides: { crash: { keep: 1 } } });
+    const bot = bots.runner(1);
+    try {
+        bot.start('crash bundle test');
+        await bot.waitFor((state) => state.name === 'running', 30000);
+        const jailTmp = path.join(baseDir, 'fake', 'jails-root', 'jails', 'b1', 'tmp');
+        fs.writeFileSync(path.join(jailTmp, 'cathook-made-up-1.log'), 'old cathook log\n');
+        fs.writeFileSync(path.join(jailTmp, 'cathook-made-up-2.log'), 'cathook started for dryrun_bot1\nmade-up crash handler stack trace\n');
+        const later = Date.now() / 1000 + 5;
+        fs.utimesSync(path.join(jailTmp, 'cathook-made-up-2.log'), later, later);
+        await bot.waitFor((state) => state.name === 'backoff', 30000);
+        const [bundle, ...older] = listBundles(bots.config, 'b1');
+        assert.equal(older.length, 0);
+        assert.equal(bundle.kind, 'game');
+        assert.equal(bundle.code, 139);
+        const summary = JSON.parse(fs.readFileSync(path.join(bundle.dir, 'summary.json'), 'utf8'));
+        assert.equal(summary.bot, 'b1');
+        assert.equal(summary.exit_known, true);
+        assert.equal(summary.launch_mode, 'direct');
+        assert.ok(summary.argv.some((arg) => arg.includes('tf_linux64')));
+        assert.deepEqual(summary.files.sort(), ['cathook.log', 'game.log', 'steam.log']);
+        assert.equal(fs.statSync(bundle.dir).mode & 0o777, 0o700);
+        const cathook = fs.readFileSync(path.join(bundle.dir, 'cathook.log'), 'utf8');
+        assert.equal(cathook, 'cathook started for <login>\nmade-up crash handler stack trace\n', 'the newest log, masked');
+        assert.match(fs.readFileSync(path.join(bundle.dir, 'game.log'), 'utf8'), /simulated crash/);
+        assert.equal(bot.status().last_crash.id, bundle.id);
+        await bot.waitFor((state) => state.name === 'running' && state.attempt === 2, 60000);
+        assert.ok(bot.status().metrics === null || typeof bot.status().metrics === 'object');
+        bots.sampleMetrics();
+        const metrics = bot.status().metrics;
+        assert.ok(metrics.steam.processes >= 1 && metrics.steam.rss_mb >= 0, JSON.stringify(metrics));
+        assert.ok(metrics.game.processes >= 1, JSON.stringify(metrics));
+        bot.stop('crash bundle test done');
+        await bot.waitFor('idle', 30000);
+        await bot.chain;
+        assert.equal(listBundles(bots.config, 'b1').length, 1, 'a requested stop is not a crash');
+        assert.equal(bot.status().metrics, null);
+    } finally {
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('game.launch_mode steam: Steam starts TF2 from the launch options in localconfig.vdf, catpanel finds it in the Steam tree, matches its IPC peer and stops it', async () => {
+    const baseDir = tmp();
+    const bots = system(baseDir, { overrides: { game: { launch_mode: 'steam', steam_launch_timeout_seconds: 20 } } });
+    const bot = bots.runner(1);
+    try {
+        bot.start('steam mode test');
+        await bot.waitFor((state) => state.name === 'running', 60000);
+        const status = bot.status();
+        const localconfig = path.join(bot.home.steamRoot, 'userdata', String(bot.state.steamid32), 'config', 'localconfig.vdf');
+        const steam = parseVdf(fs.readFileSync(localconfig, 'utf8')).UserLocalConfigStore.Software.Valve.Steam;
+        assert.match(steam.apps['440'].LaunchOptions, /^bash -c 'cd ".*pup_tf2" && .*\.\/tf_linux64 .*' catpanel-tf2 %command%$/s);
+        assert.equal(steam.EnableGameOverlay, '0');
+        assert.equal(steam.apps['440'].OverlayAppEnable, '0');
+        assert.ok(status.pids.game && pidAlive(status.pids.game), 'the TF2 pid came from the Steam tree');
+        assert.ok(status.ipc, 'its IPC peer matched');
+        assert.match(fs.readFileSync(bot.raw.steam.file, 'utf8'), /fake steam: starting app 440 with its launch options/);
+        bot.stop('steam mode done');
+        await bot.waitFor('idle', 30000);
+        await bot.chain;
+        assert.equal(pidAlive(status.pids.game), false, 'the Steam-started TF2 was stopped');
+        assert.equal(listBundles(bots.config, 'b1').length, 0, 'a requested stop is not a crash');
     } finally {
         await bots.close();
         fs.rmSync(baseDir, { recursive: true, force: true });

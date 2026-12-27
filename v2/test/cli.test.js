@@ -365,3 +365,22 @@ test('catpanel accounts, discord and bans keep their state in files: generations
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('catpanel go --dry-run starts the panel and its bots in one step and prints the web page', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-cli-'));
+    try {
+        const first = catpanel('go', '--dry-run', '--state-dir', dir);
+        assert.equal(first.code, 0, first.stderr);
+        assert.match(first.stdout, /catpanel started: pid \d+/);
+        assert.match(first.stdout, /the panel starts b1 by itself \(bots\.autostart\)/);
+        assert.match(first.stdout, /web page: http:\/\/127\.0\.0\.1:\d+\. /);
+        const again = catpanel('go', 'b1', '--dry-run', '--state-dir', dir);
+        assert.equal(again.code, 0, again.stderr);
+        assert.match(again.stdout, /catpanel is running \(pid \d+\)/);
+        assert.match(again.stdout, /starting: b1/);
+        assert.equal(catpanel('go', 'b0', '--dry-run', '--state-dir', dir).code, 2);
+    } finally {
+        catpanel('stop', '--dry-run', '--state-dir', dir);
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

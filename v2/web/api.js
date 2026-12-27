@@ -50,6 +50,8 @@ export async function logout() {
 
 export const getState = () => call('GET', '/api/state');
 export const getLog = (name, lines = 200) => call('GET', `/api/bot/${bot(name)}/log?lines=${lines}`);
+export const getCrashes = (name) => call('GET', `/api/bot/${bot(name)}/crashes`);
+export const getCrash = (name, id) => call('GET', `/api/bot/${bot(name)}/crashes/${encodeURIComponent(id)}`);
 export const startBot = (name) => call('POST', `/api/bot/${bot(name)}/restart`, {});
 export const stopBot = (name) => call('POST', `/api/bot/${bot(name)}/terminate`, {});
 export const stopAll = () => call('POST', '/api/bots/stop_all', { confirm: CONFIRM_STOP_ALL });
@@ -57,6 +59,12 @@ export const startBots = (bots) => call('POST', '/api/bots/start', { bots });
 export const restartBots = (bots) => call('POST', '/api/bots/restart', { bots, confirm: CONFIRM_RESTART_ALL });
 export const setBotCount = (count) => call('POST', '/api/bots/count', { count });
 export const getSettings = () => call('GET', '/api/settings');
+export const getExtras = () => call('GET', '/api/extras');
+export const saveDiscord = (url) => call('POST', '/api/extras/discord', { url });
+export const clearDiscord = () => call('POST', '/api/extras/discord/clear', {});
+export const saveSteamKey = (key) => call('POST', '/api/extras/steam-key', { key });
+export const clearSteamKey = () => call('POST', '/api/extras/steam-key/clear', {});
+export const setGeneration = (name, generation) => call('POST', `/api/bot/${bot(name)}/generation`, { generation });
 export const saveSettings = (settings) => call('POST', '/api/settings', { settings });
 export const exec = (name, cmd) => call('POST', '/api/ipc/exec', { bot: name, cmd });
 export const execAll = (cmd) => call('POST', '/api/ipc/exec_all', { cmd, confirm: CONFIRM_EXEC_ALL });

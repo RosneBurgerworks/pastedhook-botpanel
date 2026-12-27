@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
+process.title = 'tf_linux64';
 
 const env = process.env;
 const args = process.argv.slice(2);

@@ -55,12 +55,31 @@
       </form>
     </details>
 
+    <details id="extras">
+      <summary>Discord and Steam API key</summary>
+      <form id="discord-form" class="extra">
+        <label for="discord-url">Discord webhook</label>
+        <span id="discord-state" class="muted"></span>
+        <input id="discord-url" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+        <button type="submit">Save</button>
+        <button id="discord-clear" type="button">Remove</button>
+      </form>
+      <form id="steamkey-form" class="extra">
+        <label for="steam-key">Steam Web API key (ban tracker)</label>
+        <span id="steamkey-state" class="muted"></span>
+        <input id="steam-key" type="password" autocomplete="off" maxlength="64">
+        <button type="submit">Save</button>
+        <button id="steamkey-clear" type="button">Remove</button>
+      </form>
+      <p class="muted">Bots pick up a new webhook at their next start. The ban tracker itself is switched on in Settings. Saved values are never shown again.</p>
+    </details>
+
     <div class="table-wrap">
       <table id="bots">
         <thead>
           <tr>
             <th>bot</th><th>state</th><th>for</th><th>reason</th><th>starts</th><th>failures</th><th>display</th><th>Steam / TF2 pid</th>
-            <th>IPC</th><th>name</th><th>friend id</th><th>beat</th><th>server</th><th>map</th><th>team</th><th>class</th><th>health</th><th>score</th><th title="accounts generation: 0 reads accounts.txt, G the same line of accountsG.txt">gen</th><th>ban check</th><th></th>
+            <th>IPC</th><th>name</th><th>friend id</th><th>beat</th><th>server</th><th>map</th><th>team</th><th>class</th><th>health</th><th>score</th><th title="accounts generation: 0 reads accounts.txt, G the same line of accountsG.txt">gen</th><th>ban check</th><th title="memory and CPU of the bot's Steam and TF2 processes">RAM · CPU</th><th></th>
           </tr>
         </thead>
         <tbody id="bots-body"></tbody>
@@ -73,12 +92,19 @@
         <h2 id="detail-title"></h2>
         <button id="detail-close" type="button">Close</button>
       </div>
+      <p class="generation">Accounts generation <strong id="detail-generation">-</strong>
+        <button id="generation-next" type="button">Use the next account file</button>
+        <button id="generation-reset" type="button">Back to accounts.txt</button></p>
       <form id="exec-form">
         <label for="exec-cmd">Console command</label>
         <input id="exec-cmd" placeholder="echo hello" autocomplete="off" maxlength="4047">
         <button id="exec-send" type="submit">Run</button>
       </form>
       <div id="log" class="log" role="log" aria-live="polite"></div>
+      <h3>Crashes</h3>
+      <p id="crashes-empty" class="muted">No crash bundles for this bot.</p>
+      <ul id="crashes" class="crashes"></ul>
+      <pre id="crash-text" class="log" hidden></pre>
     </section>
   </section>
 

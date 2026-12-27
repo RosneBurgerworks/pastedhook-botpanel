@@ -174,7 +174,7 @@ export function steamRuntimeScript(steamRoot, exists = fs.existsSync) {
 
 export const WEBHELPER_CACHE_DIRS = Object.freeze(['config/htmlcache', 'config/cefdata', 'config/overlayhtmlcache', 'appcache/httpcache', 'appcache/cefdata']);
 
-function realInside(file, roots) {
+export function realInside(file, roots) {
     let real;
     try {
         real = fs.realpathSync(file);

@@ -125,3 +125,47 @@ test('daemon: bot slots are listed while idle, ranges and all start them, bots w
         fs.rmSync(baseDir, { recursive: true, force: true });
     }
 });
+
+test('daemon: the extras routes save the Discord webhook and the Steam key without ever returning them, and move a bot between accounts generations', async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-daemon-'));
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1] });
+    const config = validateConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } });
+    const daemon = await runDaemon({ config, mode: 'dry', extraEnv: environment.env });
+    const token = fs.readFileSync(runtimeFiles(config).token, 'utf8').trim();
+    const send = async (route, body) => {
+        const response = await fetch(new URL(route, daemon.info.url), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        return { status: response.status, body: await response.json() };
+    };
+    try {
+        const first = await call(daemon.info, 'GET', '/api/extras', token);
+        assert.equal(first.body.discord.set, false);
+        assert.equal(first.body.steam_api_key.set, false);
+        assert.equal((await send('/api/extras/discord', { url: 'https://example.com/not-a-webhook' })).status, 400);
+        const webhook = 'https://discord.com/api/webhooks/123456789012345/made-up-daemon-token_0123456789';
+        const saved = await send('/api/extras/discord', { url: webhook });
+        assert.equal(saved.status, 200);
+        assert.equal(saved.body.discord.webhook_id, '123456789012345');
+        assert.equal(fs.statSync(config.discord.webhook_file).mode & 0o777, 0o600);
+        assert.equal((await send('/api/extras/steam-key', { key: 'nope' })).status, 400);
+        const key = await send('/api/extras/steam-key', { key: '0123456789abcdef0123456789abcdef' });
+        assert.equal(key.body.steam_api_key.set, true);
+        const answers = JSON.stringify([saved.body, key.body, (await call(daemon.info, 'GET', '/api/extras', token)).body]);
+        assert.ok(!answers.includes('made-up-daemon-token') && !answers.includes('0123456789abcdef'), 'secrets never come back');
+        assert.equal((await send('/api/extras/discord/clear', {})).body.discord.set, false);
+        assert.equal(fs.existsSync(config.discord.webhook_file), false);
+        const moved = await send('/api/bot/b1/generation', { generation: 'next' });
+        assert.equal(moved.body.generation, 1);
+        assert.equal(moved.body.has_line, false);
+        assert.match(moved.body.note, /accounts1\.txt does not exist/);
+        assert.equal((await send('/api/bot/b1/generation', { generation: 0 })).body.generation, 0);
+        assert.equal((await send('/api/bot/b1/generation', { generation: 'x' })).status, 400);
+        assert.deepEqual((await call(daemon.info, 'GET', '/api/bot/b1/crashes', token)).body, { bot: 'b1', crashes: [] });
+        assert.equal((await call(daemon.info, 'GET', '/api/bot/b1/crashes/2026-01-01T00-00-00-000Z-game', token)).status, 404);
+        const log = fs.readFileSync(path.join(config.paths.logs_dir, 'daemon.log'), 'utf8');
+        assert.ok(!log.includes('made-up-daemon-token') && !log.includes('0123456789abcdef'));
+    } finally {
+        await call(daemon.info, 'POST', '/api/shutdown', token);
+        await daemon.done;
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});

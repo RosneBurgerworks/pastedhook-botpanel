@@ -102,6 +102,25 @@ export function banTitle(ban) {
     return last ? `accounts generation ${last.generation} banned at ${last.at}: ${last.reason}` : '';
 }
 
+export function metricsText(metrics) {
+    const total = metrics?.total;
+    if (!total)
+        return '-';
+    const memory = total.rss_mb >= 1024 ? `${(total.rss_mb / 1024).toFixed(1)} GB` : `${total.rss_mb} MB`;
+    return total.cpu === null || total.cpu === undefined ? memory : `${memory} · ${Math.round(total.cpu)}%`;
+}
+
+export function metricsTitle(metrics) {
+    const part = (label, value) => (value ? `${label} ${value.rss_mb} MB${value.cpu === null ? '' : `, ${value.cpu}% CPU`}, ${value.processes} process(es), ${value.threads} threads` : '');
+    return [part('Steam', metrics?.steam), part('TF2', metrics?.game)].filter(Boolean).join('; ');
+}
+
+export function crashText(crash) {
+    const exit = crash.signal ? `signal ${crash.signal}` : crash.code === null || crash.code === undefined ? 'exit unknown' : `code ${crash.code}`;
+    const when = crash.at ? new Date(crash.at).toLocaleString() : crash.id;
+    return `${when}: ${crash.kind === 'steam' ? 'Steam' : 'TF2'}, ${exit} (${crash.files.map((file) => file.name).filter((name) => name !== 'summary.json').join(', ')})`;
+}
+
 export function botRows(state, now = Date.now()) {
     const bots = [...(state?.bots ?? [])].sort((a, b) => Number(a.bot.slice(1)) - Number(b.bot.slice(1)));
     return bots.map((status) => ({
@@ -121,6 +140,8 @@ export function botRows(state, now = Date.now()) {
         ban: banText(status.ban),
         banClass: banClass(status.ban),
         banTitle: banTitle(status.ban),
+        metrics: metricsText(status.metrics),
+        metricsTitle: metricsTitle(status.metrics),
         actions: actionsFor(status)
     }));
 }

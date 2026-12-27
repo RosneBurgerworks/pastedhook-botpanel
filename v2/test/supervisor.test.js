@@ -52,7 +52,7 @@ test('happy path walks idle -> queued -> preparing -> display -> steam_starting 
     assert.deepEqual(effectTypes(log[3]), ['spawn_steam', 'set_timer:steam_startup', 'set_timer:steam_login']);
     assert.equal(log[3].effects[1].ms, 900000);
     assert.deepEqual(effectTypes(log[5]), ['clear_timers', 'set_timer:game_delay']);
-    assert.equal(log[5].effects[1].ms, 8000);
+    assert.equal(log[5].effects[1].ms, 10000);
     assert.deepEqual(effectTypes(log[6]), ['spawn_game', 'set_timer:game_ready']);
     assert.equal(log[6].effects[0].steamid32, 42);
     assert.deepEqual(effectTypes(log[8]), ['clear_timers', 'set_timer:stable']);

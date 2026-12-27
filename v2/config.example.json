@@ -133,6 +133,7 @@
     "tf2_overlay": true,
     "textmode": true,
     "launch_mode": "direct",
+    "steam_launch_timeout_seconds": 90,
     "binary": "./tf_linux64",
     "check_libraries": true,
     "console_log": true,
@@ -144,6 +145,7 @@
     "sound": false,
     "core_dumps": false,
     "gdb_crash_reports": false,
+    "cathook_log_dir": "/tmp",
     "port_base": 30000,
     "port_stride": 10,
     "dxvk_log_level": "none",
@@ -168,6 +170,16 @@
     "identity_timeout_seconds": 60,
     "missing_hard_limit_seconds": 180,
     "restart_unresponsive": true
+  },
+  "crash": {
+    "enabled": true,
+    "dir": null,
+    "keep": 20,
+    "keep_cores": 2,
+    "log_lines": 400
+  },
+  "metrics": {
+    "interval_seconds": 5
   },
   "ban_tracker": {
     "enabled": false,

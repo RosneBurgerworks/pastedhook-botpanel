@@ -108,3 +108,15 @@ export function fixedFirejailConfig(text) {
 export function firejailSteps(sudo, file, target = FIREJAIL_CONFIG) {
     return [[sudo, 'cp', '-n', target, `${target}.catpanel.bak`], [sudo, 'install', '-m', '0644', file, target]];
 }
+
+export function procHidepid(mounts) {
+    const line = String(mounts).split('\n').find((entry) => /^\S+ \/proc proc /.test(entry));
+    if (!line)
+        return null;
+    const option = line.split(' ')[3].split(',').find((entry) => entry.startsWith('hidepid='));
+    return option ? option.slice(8) : 'off';
+}
+
+export function hidepidHides(value) {
+    return ['2', 'invisible', '1', 'noaccess'].includes(String(value));
+}

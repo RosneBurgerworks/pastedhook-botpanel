@@ -285,3 +285,42 @@ dialog menu {
 .setting {
     display: contents;
 }
+
+.crashes {
+    list-style: none;
+    padding: 0;
+    margin: 0.3rem 0;
+}
+
+button.link {
+    background: none;
+    border: none;
+    padding: 0.1rem 0;
+    color: var(--accent);
+    cursor: pointer;
+    text-align: left;
+}
+
+#crash-text {
+    white-space: pre-wrap;
+    max-height: 24rem;
+}
+
+#extras .extra {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.4rem 0;
+}
+
+#extras .extra input {
+    min-width: 18rem;
+}
+
+.generation {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+}

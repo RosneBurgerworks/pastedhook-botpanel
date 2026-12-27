@@ -42,11 +42,11 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | `ldd` dependency check | ✓ preflight `tf2_libraries` and before each start (`game.check_libraries`) |
 | Steam `--reset` path | ✓ after a Steam Runtime or library error the retry runs the jailed `steam --reset` first |
 | clearing old Steam logs before a start | ✓ `steam.clear_logs` |
-| TF2 launch through Steam (`-applaunch 440`) | ✗ (later, on request); v2 starts TF2 directly in the jail |
+| TF2 launch through Steam (`-applaunch 440`) | ✓ `game.launch_mode` steam (direct stays the default): TF2's launch options in the bot's own `localconfig.vdf` run the direct-mode script through `bash -c`, so TF2 still starts from the bot's overlay with its autoexec; the old steam mode ran the shared install |
 | account generations (`accounts<N>.txt`) | ✓ the same files beside `paths.accounts_file`; each bot's generation kept in `<state_dir>/generations.json` across panel restarts (the old panel kept it in memory, so a restart put a banned bot back on its banned account); `catpanel accounts` (C) |
 | Discord webhooks | ✓ the old `cat set discord.*` lines after `cat_load bot` (reports from every bot, chat from `discord.chat_bots`, b1), the URL quoted; in a 0600 file (`catpanel discord set`), masked in the raw logs (C) |
 | navmesh sync | ✓ in `catpanel update`: v2's own shallow checkout of the database, its plain `.nav` files copied into the TF2 maps directory when they differ (C) |
-| gdb crash reports, crash dumps | ✗ (phase 8, crash bundles) |
+| gdb crash reports, crash dumps | ✓ crash bundles (phase 8): `<state_dir>/crashes/bN/<time>-game` or `-steam`, with the cathook log copied out of the jail as you (the old panel used sudo), `gdb.txt` and the core when switched on; `catpanel crash`, and the UI's bot details |
 | synthetic hardware identity in the txtmode Steam shim | — out of scope: hardware-fingerprint spoofing |
 
 ## Scripts
@@ -69,5 +69,6 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 
 - **A, done 2026-12-24: running many bots.** Bot slots (`bots.count`) shown idle in the table and set from the UI or the CLI, saved to the config file; ranges and lists (`1-32`, `b1-b32`, `1,4,7`, `all`) in the start box, `catpanel restart`, `catpanel terminate` and setup; Start all; Restart all with a typed confirmation; `scheduler.max_starting` (the old max concurrent bots, 3); bots without an account line refused up front.
 - **B, done 2026-12-26: running them unattended.** Settings changed from the UI and saved (`lib/settings.js`); the Steam login timeout and the login-UI timeout; the auto-restart toggle; keeping bots across a panel restart (`catpanel stop --keep-bots`, `catpanel reload`, adoption after a crash); the remaining `bot.js` checks (webhelper cleanup, VGUI warning, `ldd`, `--reset`, log clearing).
+- **Phase 8 and the rest of setup, done 2026-12-27:** crash bundles, memory and CPU per bot, the Steam launch mode, setup's Steam seed, `root.conf`, cathook build and `hidepid` advice, `CUTOVER.md`, `catpanel go` and the menu.
 - **C, done 2026-12-27: the extras.** Ban tracker, Discord webhooks, account generations, navmesh sync, system packages and sysctls in setup.
 - **Phase 8:** crash bundles and metrics.

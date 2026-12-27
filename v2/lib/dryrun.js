@@ -85,7 +85,7 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         display: { mode: 'per_bot', per_bot: { base: 4200 }, xvfb: path.join(FAKE_DIR, 'Xvfb'), socket_dir: socketDir, lock_dir: dirs.x11, start_timeout_seconds: 5 },
         jail: { firejail: path.join(FAKE_DIR, 'firejail') },
         network: { sysfs_dir: dirs.sysfs, route_file: path.join(fake, 'route'), nordvpn: path.join(FAKE_DIR, 'nordvpn') },
-        steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
+        steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, logged_in_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
         game: { tf2_path: dirs.tf2 },
         discord: { webhook_file: path.join(fake, 'discord.webhook') },
         ban_tracker: { api_key_file: path.join(fake, 'steam-web-api-key') },
