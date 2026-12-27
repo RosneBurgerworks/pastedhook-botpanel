@@ -1,6 +1,6 @@
 # v2 against the old panel: feature by feature (2026-12-24)
 
-The user, after `bot 5` started only b5: "this is why u have to create it from scratch what old panel has or had". This is the inventory of what the old panel does, from its sources (`catbot-ipc-web-panel-main/app.js`, `forever/app.js` routes, `forever/botmanager.js`, `forever/bot.js`, `forever/config.js` and `ch-settings.json`, `script.js` with `public/index.html`, and `start`, `update`, `stop`), with where v2 stands. Every missing item has a phase below; nothing is left out silently.
+The user, after `bot 5` started only b5: "this is why u have to create it from scratch what old panel has or had". This is the inventory of what the old panel does, from its sources (removed from the repository on 2026-12-27; they are in the git history before that commit) (`catbot-ipc-web-panel-main/app.js`, `forever/app.js` routes, `forever/botmanager.js`, `forever/bot.js`, `forever/config.js` and `ch-settings.json`, `script.js` with `public/index.html`, and `start`, `update`, `stop`), with where v2 stands. Every missing item has a phase below; nothing is left out silently.
 
 `✓` in v2 · `≈` in v2, done differently · `✗` missing, with its phase · `—` dropped, with the reason
 

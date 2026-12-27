@@ -1,5 +1,7 @@
 # Moving from the old panel to v2
 
+**Done on 2026-12-27:** the old panel's files (`catbot-ipc-web-panel-main/`, `catbot-ipc-server-main/`, `cat-steamtxtmode/`, `start`, `stop`, `update` and the other old scripts) were removed from the repository, and its local data (`user_instances/`, `catbot-database/`) deleted. They are still in the git history: `git revert $(git log --diff-filter=D --format=%h -1 -- start)` brings the files back. Your last uncommitted edits to `start` are in `~/.local/state/catpanel/old-panel/` (`start.edited`, `start.edits.patch`). The rest of this page is how the move was meant to go, kept for reference.
+
 v2 never stops, changes or removes anything of the old panel. Both can run at the same time, because v2 has its own bot homes (`~/.local/state/catpanel/instances`), its own IPC segment (`/dev/shm/catpanel_ipc`), its own displays and its own web port. They must not run the same bot number: the same account line would log the same Steam account in twice, and they would use the same network namespace and ports.
 
 ## 1. Check v2
@@ -44,5 +46,5 @@ catpanel go all
 - **First start of each bot:** a v2 bot home is new, so Steam logs in fresh for every account the first time. Accounts with Steam Guard need their code once.
 - **The old IPC server** keeps running until `./stop`; v2 does not use it.
 - **The shared Steam** (`/opt/catbot-shared-steam`) is the VGUI client the bots need, and nothing here can download it again. Keep a backup: `catpanel steam-seed backup` (about 1.5 GB in `~/.local/state/catpanel`); `catpanel steam-seed restore` puts it back, and setup does that by itself when the folder is missing.
-- **Going back:** `catpanel stop`, then the old `./start`. Nothing of the old panel was changed, so it starts as before.
+- **Going back:** `catpanel stop`, bring the old files back with the `git revert` above, then `./start`. Its bot homes are gone, so its bots log in fresh.
 - **Removing the old panel:** v2 removes nothing. When you no longer want it, stop it, keep `accounts*.txt` and `configs/bot.conf` (v2 copies it into `/opt/cathook` as `./start` did), and delete the old directories yourself. The sysctl files the old `./start` wrote (`/etc/sysctl.d/99-cathook-*.conf`) are still useful; v2's setup only adds what is missing, in `/etc/sysctl.d/99-catpanel.conf`.
