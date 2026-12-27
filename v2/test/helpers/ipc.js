@@ -7,14 +7,13 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const V2 = path.resolve(here, '../..');
-const REPO = path.resolve(V2, '..');
 const IPC = path.join(V2, 'ipc');
 export const IPCD = path.join(IPC, 'build', 'catpanel-ipcd');
-const STRUCTS = path.join(REPO, 'catbot-ipc-server-main', 'src');
+const STRUCTS = path.join(IPC, 'test');
 const SIMPLEIPC_CANDIDATES = [
     process.env.CATPANEL_SIMPLEIPC_INCLUDE,
     path.join(os.homedir(), 'pastedhook', 'external', 'simple-ipc', 'include'),
-    path.join(REPO, 'catbot-ipc-server-main', 'simple-ipc', 'include')
+    path.join(IPC, 'test', 'vendor')
 ].filter(Boolean);
 
 function upToDate(target, sources) {
