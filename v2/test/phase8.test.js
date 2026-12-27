@@ -182,3 +182,80 @@ test('the shared Steam seed: the update block in steam.cfg, and a copy that leav
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+function fakeSeed(root, version) {
+    for (const sub of ['ubuntu12_32/steam-runtime', 'package', 'logs', 'linux64'])
+        fs.mkdirSync(path.join(root, sub), { recursive: true });
+    fs.writeFileSync(path.join(root, 'steam.sh'), '#!/bin/sh\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, 'ubuntu12_32', 'steam'), 'fake client', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, 'ubuntu12_32', 'steam-runtime', 'run.sh'), '#!/bin/sh\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, 'package', 'steam_client_ubuntu12.manifest'), `"ubuntu12" { "version" "${version}" }\n`);
+    fs.writeFileSync(path.join(root, 'local.vdf'), '"MachineUserConfigStore" { "Software" { "Valve" { "Steam" { "ConnectCache" { "made-up" "token" } "Other" "kept" } } } }\n');
+    fs.writeFileSync(path.join(root, 'logs', 'old.txt'), 'old log');
+}
+
+test('the shared Steam backup: an archive without steamapps, logs and local.vdf, mode 0600, that restores into an empty folder with steamapps linked again', async () => {
+    const { backupSeed, restoreSeed, seedArchives, seedVersion } = await import('../lib/seed.js');
+    const { updatesBlocked } = await import('../lib/steam.js');
+    const dir = tmp();
+    try {
+        const steamapps = path.join(dir, 'host', 'steamapps');
+        fs.mkdirSync(steamapps, { recursive: true });
+        const root = path.join(dir, 'catbot-shared-steam');
+        fakeSeed(root, '1689034492');
+        fs.symlinkSync(steamapps, path.join(root, 'steamapps'));
+        for (const zstd of [true, false]) {
+            const state = path.join(dir, `state-${zstd}`);
+            const result = backupSeed({ root, dir: state, zstd });
+            assert.equal(result.version, '1689034492');
+            assert.equal(path.basename(result.file), `steam-seed-1689034492.tar.${zstd ? 'zst' : 'gz'}`);
+            assert.equal(fs.statSync(result.file).mode & 0o777, 0o600);
+            const members = spawnSync('tar', [zstd ? '--zstd' : '--gzip', '-tf', result.file], { encoding: 'utf8' }).stdout.split('\n');
+            assert.ok(members.includes('catbot-shared-steam/package/steam_client_ubuntu12.manifest'));
+            for (const left of ['local.vdf', 'logs/old.txt', 'steamapps'])
+                assert.ok(!members.some((member) => member === `catbot-shared-steam/${left}` || member.startsWith(`catbot-shared-steam/${left}/`)), `${left} is not in the backup`);
+            assert.deepEqual(seedArchives(state).map((entry) => entry.version), ['1689034492']);
+            const restored = path.join(dir, `restored-${zstd}`);
+            const back = restoreSeed({ file: result.file, root: restored, steamapps, blockUpdates: true });
+            assert.deepEqual(back, { version: '1689034492', ready: true });
+            assert.equal(seedVersion(restored), '1689034492');
+            assert.equal(fs.readlinkSync(path.join(restored, 'steamapps')), fs.realpathSync(steamapps));
+            assert.ok(updatesBlocked(restored));
+            assert.equal(fs.existsSync(path.join(restored, 'local.vdf')), false);
+            assert.throws(() => restoreSeed({ file: result.file, root: restored }), /is not empty/);
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('each bot has its own local.vdf, without the login cache of the shared one; a link left from before is replaced, and the bot\'s own file is kept', async () => {
+    const { prepareSteamLinks, privateLocalVdf } = await import('../lib/home.js');
+    const dir = tmp();
+    try {
+        const shared = path.join(dir, 'shared');
+        fakeSeed(shared, '1689034492');
+        const home = path.join(dir, 'home');
+        fs.mkdirSync(home, { mode: 0o700 });
+        const steamRoot = path.join(home, '.local/share/Steam');
+        fs.mkdirSync(steamRoot, { recursive: true });
+        fs.symlinkSync(path.join(shared, 'local.vdf'), path.join(steamRoot, 'local.vdf'));
+        const logs = [];
+        const result = prepareSteamLinks({ sharedRoot: shared, steamRoot, home, log: (level, message) => logs.push(message) });
+        assert.equal(result.ready, true);
+        const own = path.join(steamRoot, 'local.vdf');
+        assert.ok(fs.lstatSync(own).isFile());
+        assert.equal(fs.statSync(own).mode & 0o777, 0o600);
+        const parsed = parseVdf(fs.readFileSync(own, 'utf8'));
+        assert.equal(parsed.MachineUserConfigStore.Software.Valve.Steam.Other, 'kept');
+        assert.equal(parsed.MachineUserConfigStore.Software.Valve.Steam.ConnectCache, undefined);
+        assert.ok(logs.some((line) => /local\.vdf is the bot's own now/.test(line)));
+        fs.writeFileSync(own, '"MachineUserConfigStore" { "Mine" "1" }\n');
+        assert.equal(privateLocalVdf(shared, steamRoot), false);
+        assert.match(fs.readFileSync(own, 'utf8'), /Mine/);
+        assert.ok(fs.lstatSync(path.join(steamRoot, 'steam.sh')).isSymbolicLink(), 'the other entries are still links');
+        assert.match(fs.readFileSync(path.join(shared, 'local.vdf'), 'utf8'), /ConnectCache/, 'the shared file is untouched');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

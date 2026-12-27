@@ -4,9 +4,11 @@ import { botHome, botName } from './paths.js';
 import { steamRootReady, steamRuntimeScript } from './steam.js';
 import { tf2OverlayPath } from './game.js';
 import { withDiscord } from './discord.js';
+import { parseVdf, stringifyVdf } from './vdf.js';
 
 export const STEAM_LOCAL_DIRS = Object.freeze(['appcache', 'config', 'logs', 'package', 'userdata']);
-const STEAM_SKIP = new Set([...STEAM_LOCAL_DIRS, 'registry.vdf', 'steamapps', 'steamapps_old']);
+export const STEAM_PRIVATE_FILES = Object.freeze(['local.vdf']);
+const STEAM_SKIP = new Set([...STEAM_LOCAL_DIRS, ...STEAM_PRIVATE_FILES, 'registry.vdf', 'steamapps', 'steamapps_old']);
 const AUTOEXEC_FILES = Object.freeze(['cat_autoexec.cfg', 'cat_autoexec_textmode.cfg']);
 export const AUTOEXEC_LINES = Object.freeze(['cat_ipc_connect', 'cat_load bot']);
 export const LEGACY_IPC_SEGMENT = 'cathook_followbot_server';
@@ -83,6 +85,32 @@ function ensureDirectory(dir, home) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
+export function withoutKey(node, key) {
+    if (node === null || typeof node !== 'object')
+        return node;
+    return Object.fromEntries(Object.entries(node).filter(([name]) => name.toLowerCase() !== key.toLowerCase()).map(([name, value]) => [name, withoutKey(value, key)]));
+}
+
+export function privateLocalVdf(sharedRoot, steamRoot) {
+    const file = path.join(steamRoot, 'local.vdf');
+    const status = lstat(file);
+    if (status && !status.isSymbolicLink())
+        return false;
+    if (status)
+        fs.unlinkSync(file);
+    let body;
+    try {
+        body = fs.readFileSync(path.join(sharedRoot, 'local.vdf'), 'utf8');
+    } catch {
+        return Boolean(status);
+    }
+    try {
+        fs.writeFileSync(file, stringifyVdf(withoutKey(parseVdf(body), 'ConnectCache')), { mode: 0o600 });
+    } catch {
+    }
+    return true;
+}
+
 export function prepareSteamLinks({ sharedRoot, steamRoot, home, log }) {
     if (!steamRootReady(sharedRoot))
         return { ready: false, reason: `shared Steam root ${sharedRoot} is not ready (needs steam.sh, ubuntu12_32/steam, ubuntu12_32/steam-runtime/run.sh)` };
@@ -100,6 +128,8 @@ export function prepareSteamLinks({ sharedRoot, steamRoot, home, log }) {
             linked += 1;
     }
     fs.rmSync(path.join(steamRoot, '.crash'), { force: true });
+    if (privateLocalVdf(sharedRoot, steamRoot))
+        log('info', `${path.join(steamRoot, 'local.vdf')} is the bot's own now, without the login cache of the shared one`);
     const dotSteam = path.join(home, '.steam');
     ensureDirectory(dotSteam, home);
     const toRoot = path.relative(dotSteam, steamRoot) || '.';

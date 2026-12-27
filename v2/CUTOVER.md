@@ -43,5 +43,6 @@ catpanel go all
 - **Accounts:** v2 reads the same `accounts.txt` (`paths.accounts_file`). The old panel forgot which bots had moved to `accounts1.txt` and later files when it restarted. If a bot's account is banned, move it with `catpanel accounts b3 1`; the ban tracker does this by itself once it is on.
 - **First start of each bot:** a v2 bot home is new, so Steam logs in fresh for every account the first time. Accounts with Steam Guard need their code once.
 - **The old IPC server** keeps running until `./stop`; v2 does not use it.
+- **The shared Steam** (`/opt/catbot-shared-steam`) is the VGUI client the bots need, and nothing here can download it again. Keep a backup: `catpanel steam-seed backup` (about 1 GB in `~/.local/state/catpanel`); `catpanel steam-seed restore` puts it back, and setup does that by itself when the folder is missing.
 - **Going back:** `catpanel stop`, then the old `./start`. Nothing of the old panel was changed, so it starts as before.
 - **Removing the old panel:** v2 removes nothing. When you no longer want it, stop it, keep `accounts*.txt`, and delete the old directories yourself. The sysctl files the old `./start` wrote (`/etc/sysctl.d/99-cathook-*.conf`) are still useful; v2's setup only adds what is missing, in `/etc/sysctl.d/99-catpanel.conf`.

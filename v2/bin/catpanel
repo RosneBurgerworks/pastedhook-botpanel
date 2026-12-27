@@ -35,6 +35,7 @@ import { API_KEY_PATTERN, readApiKey } from '../lib/bans.js';
 import { readWebhook, validWebhook, webhookId } from '../lib/discord.js';
 import { removeSecretFile, writeSecretFile } from '../lib/secrets.js';
 import { crashesDir, listBundles, readBundle } from '../lib/crash.js';
+import { backupSeed, restoreSeed, seedArchives, seedVersion } from '../lib/seed.js';
 import { copyNavmeshes, navmeshFiles, navmeshMapsDir, staleNavmeshes, sudoNavmeshSteps, syncNavmeshCheckout } from '../lib/navmesh.js';
 import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, hidepidHides, kernelProblems, missingTools, packageManager, packageSteps, procHidepid, sysctlBody, sysctlSteps } from '../lib/host.js';
 
@@ -82,6 +83,9 @@ commands:
   bans set-key          save a Steam Web API key (prompt, or --stdin); bans clear-key removes it
   discord [status]      the Discord webhook the bots report to; discord set saves one (prompt, or --stdin), discord
                         clear removes it; bots pick it up at their next start
+  steam-seed [status|backup [FILE]|restore [FILE]]
+                        the shared Steam the bots run (the VGUI client): its build and backups; back it up (an archive
+                        of about 1 GB in <state_dir>, without steamapps, logs and local.vdf), or put it back from one
   crash <bot> [latest|ID] list the bot's crash bundles, or show one (exit, state, files, the start of gdb.txt)
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
@@ -1165,6 +1169,65 @@ async function commandMenu(options) {
     }
 }
 
+async function commandSteamSeed(options) {
+    const action = options.positional[1] ?? 'status';
+    const { config } = resolve(options);
+    const root = config.steam.shared_root;
+    const dir = config.paths.state_dir;
+    const wanted = config.steam.vgui ? config.steam.vgui_target_version : null;
+    switch (action) {
+    case 'status': {
+        const version = seedVersion(root);
+        const backups = seedArchives(dir);
+        const ready = steamRootReady(root);
+        if (options.json) {
+            console.log(JSON.stringify({ root, ready, version, wanted, updates_blocked: updatesBlocked(root), backups }, null, 2));
+            return EXIT.ok;
+        }
+        console.log(`shared Steam: ${root}: ${ready ? `build ${version ?? 'unknown'}${wanted && version === wanted ? ' (the VGUI client)' : wanted ? `, not ${wanted}, the VGUI client the bots need` : ''}, updates ${updatesBlocked(root) ? 'blocked by steam.cfg' : 'not blocked'}` : 'missing or not a Steam install'}`);
+        if (!backups.length)
+            console.log(`backups: none in ${dir}; catpanel steam-seed backup makes one`);
+        for (const backup of backups)
+            console.log(`backup: ${backup.file}, build ${backup.version}, ${Math.round(backup.bytes / 1048576)} MB, ${new Date(backup.at).toLocaleString('sv-SE').slice(0, 16)}`);
+        return EXIT.ok;
+    }
+    case 'backup': {
+        console.log(`backing up ${root} without steamapps, logs and local.vdf; this takes a minute or two...`);
+        const result = backupSeed({ root, dir, file: options.positional[2] ?? null });
+        console.log(`backed up ${root} (build ${result.version ?? 'unknown'}) to ${result.file}: ${Math.round(result.bytes / 1048576)} MB, readable only by you`);
+        return EXIT.ok;
+    }
+    case 'restore': {
+        const file = options.positional[2] ? path.resolve(options.positional[2]) : seedArchives(dir).find((entry) => !wanted || entry.version === wanted)?.file;
+        if (!file)
+            throw new UsageError(`restore needs a backup file, and there is none${wanted ? ` of build ${wanted}` : ''} in ${dir}`);
+        if (fs.existsSync(root) && fs.readdirSync(root).length)
+            throw new UsageError(`${root} is not empty; restore never overwrites it, so move it away first`);
+        if (!fs.existsSync(root) && !writableDirectory(path.dirname(root))) {
+            const user = os.userInfo();
+            const step = [config.root_helper.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', root];
+            console.log(`${path.dirname(root)} is not writable for you, so creating ${root} takes root:\n  ${step.join(' ')}`);
+            const allowed = !options['no-root'] && (options.yes || (process.stdin.isTTY && await confirm('Run it now? sudo may ask for your password', true)));
+            if (!allowed) {
+                console.log('not restored; run the command above, then restore again');
+                return EXIT.error;
+            }
+            const made = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
+            if (made.status !== 0) {
+                console.error(`catpanel: creating ${root} failed (exit ${made.status})`);
+                return EXIT.error;
+            }
+        }
+        console.log(`restoring ${file} into ${root}...`);
+        const result = restoreSeed({ file, root, steamapps: config.steam.steamapps_source, blockUpdates: Boolean(wanted) });
+        console.log(`restored ${root}: build ${result.version ?? 'unknown'}${result.ready ? '' : ', but it is not a complete Steam install'}; steamapps links to ${config.steam.steamapps_source}`);
+        return result.ready ? EXIT.ok : EXIT.error;
+    }
+    default:
+        throw new UsageError('steam-seed needs status, backup [FILE] or restore [FILE]');
+    }
+}
+
 async function promptSecret(prompt) {
     if (!process.stdin.isTTY)
         throw new UsageError('no terminal to prompt on; pipe it in with --stdin');
@@ -1597,8 +1660,18 @@ function planSeed(config, batch) {
             block = '; the update block goes into steam.cfg in the root step';
         }
         const problem = vguiVersionProblem(config, [target]);
-        row('Steam', `${target}: build ${version}${wanted && version === wanted ? ' (the VGUI client)' : ''}${block}${problem ? `; ${problem}` : ''}`);
+        const backedUp = seedArchives(config.paths.state_dir).some((entry) => entry.version === version);
+        row('Steam', `${target}: build ${version}${wanted && version === wanted ? ' (the VGUI client)' : ''}${block}${problem ? `; ${problem}` : ''}${backedUp ? '' : '; no backup yet, and it cannot be downloaded again: catpanel steam-seed backup'}`);
         return null;
+    }
+    const backup = seedArchives(config.paths.state_dir).find((entry) => !wanted || entry.version === wanted);
+    if (backup) {
+        if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
+            const user = os.userInfo();
+            batch.add(`create ${target} for the shared Steam, owned by you`, [[batch.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', target]]);
+        }
+        row('Steam', `${target} is missing; restored from ${backup.file} (build ${backup.version}) after the root step`);
+        return { restore: backup.file, target };
     }
     const source = hostSteamRoot();
     if (!source) {
@@ -1607,7 +1680,7 @@ function planSeed(config, batch) {
     }
     const hostVersion = steamInstalledVersion([path.join(source, 'package')])?.version ?? 'unknown';
     if (wanted && hostVersion !== wanted) {
-        row('Steam', `${target} is missing. The bots need the VGUI Steam client, build ${wanted}, and your own Steam (${source}) is build ${hostVersion}, so copying it would not do. Put a copy of ${target} back from a backup or from a machine that has it, then run setup again.`);
+        row('Steam', `${target} is missing. The bots need the VGUI Steam client, build ${wanted}, and your own Steam (${source}) is build ${hostVersion}, so copying it would not do. Put it back with catpanel steam-seed restore FILE (a backup made with catpanel steam-seed backup), or copy ${target} from a machine that has it, then run setup again.`);
         return { failed: true };
     }
     if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
@@ -1623,6 +1696,12 @@ function copySeed(config, seed) {
         return false;
     if (!seed)
         return true;
+    if (seed.restore) {
+        console.log(`  restoring ${seed.restore}...`);
+        const result = restoreSeed({ file: seed.restore, root: seed.target, steamapps: config.steam.steamapps_source, blockUpdates: Boolean(config.steam.vgui) });
+        row('Steam', `restored ${seed.target}: build ${result.version ?? 'unknown'}`);
+        return result.ready;
+    }
     if (!fs.existsSync(seed.target) && !writableDirectory(path.dirname(seed.target))) {
         row('Steam', `${seed.target} was not created, so nothing was copied`);
         return false;
@@ -1849,6 +1928,7 @@ async function main(argv) {
     case 'discord': return commandDiscord(options);
     case 'crash': return commandCrash(options);
     case 'go': return commandGo(options);
+    case 'steam-seed': return commandSteamSeed(options);
     case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);
