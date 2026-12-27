@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { defaultRouteInterface, findExecutable, nordvpnConnected, resolveUplink, vpnCandidates } from '../lib/network.js';
+import { defaultRouteInterface, findExecutable, nordvpnConnected, resolveUplink, tailscaleExitNode, vpnCandidates } from '../lib/network.js';
 
 const ROUTE_HEADER = 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT';
 const route = (...rows) => [ROUTE_HEADER, ...rows.map((row) => row.join('\t'))].join('\n') + '\n';
@@ -80,7 +80,7 @@ test('require_vpn: an up VPN interface is the uplink; down, missing or non-VPN i
     assert.match((await resolveUplink(net.network({ uplink: 'eno1' }))).problem, /eno1 is not a VPN interface/);
     net.cleanup();
     const down = world({ interfaces: { eno1: '0x1003', tun0: '0x1090' }, routes: [DEFAULT_VIA('eno1')] });
-    assert.match((await resolveUplink(down.network())).problem, /no VPN interface \(nordlynx, nordtun, tun\* or wg\*\) is up/);
+    assert.match((await resolveUplink(down.network())).problem, /no VPN interface \(nordlynx, nordtun, tun\*, wg\*, tailscale0 or proton0\) is up/);
     down.cleanup();
 });
 
@@ -98,4 +98,30 @@ test('require_vpn with the NordVPN CLI present: it must say Connected, and the i
     fs.writeFileSync(path.join(net.network().sysfs_dir, 'nordlynx', 'flags'), '0x1090\n');
     assert.match((await resolveUplink(net.network({ nordvpn: cli }), { run: async () => 'Status: Connected' })).problem, /no VPN interface .* is up/);
     net.cleanup();
+});
+
+test('VPN names come from network.vpn_interfaces; the NordVPN check applies to its own interfaces only; Tailscale needs an exit node', async () => {
+    const net = world({ interfaces: { eno1: '0x1003', wg0: '0x1091', myvpn3: '0x1091' }, routes: [DEFAULT_VIA('eno1')] });
+    const nord = path.join(net.dir, 'nordvpn');
+    fs.writeFileSync(nord, '#!/bin/sh\necho "Status: Disconnected"\n', { mode: 0o755 });
+    assert.deepEqual(await resolveUplink(net.network({ nordvpn: nord })), { ok: true, uplink: 'wg0', vpn: true, nordvpn: false }, 'a disconnected NordVPN does not block a WireGuard uplink');
+    assert.match((await resolveUplink(net.network({ uplink: 'myvpn3' }))).problem, /myvpn3 is not a VPN interface .*network\.vpn_interfaces/);
+    assert.equal((await resolveUplink(net.network({ uplink: 'myvpn3', vpn_interfaces: ['myvpn*'] }))).uplink, 'myvpn3');
+    assert.deepEqual(vpnCandidates(['eno1', 'wg0', 'myvpn3', 'nordlynx'], ['myvpn*', 'wg*', 'nordlynx']), ['nordlynx', 'myvpn3', 'wg0']);
+    net.cleanup();
+
+    const tail = world({ interfaces: { eno1: '0x1003', tailscale0: '0x1091' }, routes: [DEFAULT_VIA('eno1')] });
+    const cli = path.join(tail.dir, 'tailscale');
+    fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
+    const without = await resolveUplink(tail.network({ tailscale: cli }), { tailscale: async () => ({ BackendState: 'Running' }) });
+    assert.match(without.problem, /uses no exit node.*tailscale up --exit-node/);
+    const asked = [];
+    const withExit = await resolveUplink(tail.network({ tailscale: cli }), { tailscale: async (file) => { asked.push(file); return { BackendState: 'Running', ExitNodeStatus: { ID: 'n1', Online: true } }; } });
+    assert.deepEqual(withExit, { ok: true, uplink: 'tailscale0', vpn: true, nordvpn: false });
+    assert.deepEqual(asked, [cli]);
+    assert.match((await resolveUplink(tail.network({ tailscale: path.join(tail.dir, 'missing') }))).problem, /no tailscale command/);
+    assert.match(tailscaleExitNode({ BackendState: 'Stopped' }).problem, /Stopped, not Running/);
+    assert.match(tailscaleExitNode({ BackendState: 'Running', ExitNodeStatus: { Online: false } }).problem, /exit node is offline/);
+    assert.match(tailscaleExitNode(null).problem, /did not answer/);
+    tail.cleanup();
 });

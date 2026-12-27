@@ -71,9 +71,11 @@ export const SCHEMA = [
     opt('display.start_timeout_seconds', 'integer', 3, 'How long to wait for a new Xvfb socket.', { min: 1, max: 120 }),
 
     opt('network.isolate', 'boolean', true, 'Run each bot in its own network namespace catbotns<N> (veth 10.200.<N>.1/.2, NAT through network.uplink) via the root helper. The old panel always did this.'),
-    opt('network.uplink', 'string', null, 'Interface the bot namespaces are NATed out of. Default: with network.require_vpn the first interface that is up of nordlynx, nordtun, tun* and wg*, otherwise the interface of the default route. The daemon resolves it when a bot starts and tears the namespace down with the same one.', { nullable: true, pattern: /^[A-Za-z0-9._@:-]{1,15}$/ }),
+    opt('network.uplink', 'string', null, 'Interface the bot namespaces are NATed out of. Default: with network.require_vpn the first interface that is up of network.vpn_interfaces (nordlynx and nordtun first), otherwise the interface of the default route. The daemon resolves it when a bot starts and tears the namespace down with the same one.', { nullable: true, pattern: /^[A-Za-z0-9._@:-]{1,15}$/ }),
     opt('network.dns', 'string[]', ['1.1.1.1', '8.8.8.8'], 'firejail --dns servers for the Steam session.'),
-    opt('network.require_vpn', 'boolean', true, 'Refuse to start a bot unless a VPN interface is up: network.uplink, which must then be nordlynx, nordtun, tun* or wg*, or else the first of those that is up; when the network.nordvpn CLI exists, its status must also say Connected. That interface becomes the namespace uplink. false: the bots use network.uplink or the default-route interface with this host\'s own IP address, and every start logs a warning (the old --nonordvpnrisk / CAT_ALLOW_NO_VPN=1).'),
+    opt('network.require_vpn', 'boolean', true, 'Refuse to start a bot unless a VPN interface is up: network.uplink, which must then match network.vpn_interfaces, or else the first of those that is up. For nordlynx and nordtun, when the network.nordvpn CLI exists, its status must also say Connected; for tailscale*, Tailscale must use an exit node. That interface becomes the namespace uplink, and the kill switch lets the bot send only through it. false: the bots use network.uplink or the default-route interface with this host\'s own IP address, and every start logs a warning (the old --nonordvpnrisk / CAT_ALLOW_NO_VPN=1).'),
+    opt('network.vpn_interfaces', 'string[]', ['nordlynx', 'nordtun', 'tun*', 'wg*', 'tailscale0', 'proton0'], 'Interface names that count as a VPN for network.require_vpn; * matches any characters (wg* is WireGuard, tun* OpenVPN). Add the name your VPN uses if it is not here. With a VPN, every bot can only send through that interface: its namespace has a kill switch, so if the VPN drops, bot traffic is refused instead of leaving through the normal connection.', { pattern: /^[A-Za-z0-9._@:*-]{1,15}$/, nonEmpty: true }),
+    opt('network.tailscale', 'string', 'tailscale', 'Tailscale CLI, looked up on PATH unless it contains a slash. When the VPN interface is tailscale*, tailscale status --json must show an exit node in use, or the bots would reach only the tailnet.'),
     opt('network.nordvpn', 'string', 'nordvpn', 'NordVPN CLI, looked up on PATH unless it contains a slash. Only consulted when it exists, as nordvpn status; other VPNs need only their interface.'),
     opt('network.sysfs_dir', 'path', '/sys/class/net', 'Where interface flags are read (<name>/flags); only tests and dry runs change it.'),
     opt('network.route_file', 'path', '/proc/net/route', 'Routing table read for the default-route interface; only tests and dry runs change it.'),
@@ -379,6 +381,8 @@ function checkValue(entry, value) {
             return describe('a list of non-empty strings');
         if (entry.pattern && value.some((item) => !entry.pattern.test(item)))
             return describe(`a list of strings matching ${entry.pattern}`);
+        if (entry.nonEmpty && value.length === 0)
+            return describe('a list with at least one entry');
         return null;
     case 'integer[]':
         if (!Array.isArray(value) || value.some((item) => !Number.isSafeInteger(item)))

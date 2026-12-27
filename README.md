@@ -98,6 +98,22 @@ When the ban tracker confirms a ban, the bot moves to the same line of the next 
 
 `catpanel --help` lists every command and option.
 
+## VPN
+
+Every bot has its own network namespace, and all the bots send through one interface on this machine, called the uplink. Setup asks which network to use:
+
+- **vpn (the default):** a bot starts only when a VPN interface is up, and each bot can send only through it. If the VPN drops, a kill switch refuses the bots' traffic instead of letting it out through your normal connection.
+- **no-vpn:** the bots use your normal connection, so Steam and the game servers see this machine's IP address.
+- **host:** no namespaces; the bots share this machine's network, without a kill switch.
+
+These interface names count as a VPN by default: `nordlynx`, `nordtun`, `tun*` (OpenVPN), `wg*` (WireGuard, including Mullvad's `wg0-mullvad`), `tailscale0` and `proton0`. If your VPN uses another name, list it in `network.vpn_interfaces` in `~/.config/catpanel/config.json`, for example `"vpn_interfaces": ["wg*", "myvpn0"]`, then run `catpanel reload`.
+
+- **WireGuard:** `wg-quick up wg0` works when the tunnel carries all traffic (`AllowedIPs = 0.0.0.0/0`).
+- **Tailscale:** works only with an exit node (`tailscale up --exit-node=<node>`), and catpanel checks that one is in use.
+- **NordVPN:** when the `nordvpn` command is installed, its status must say Connected.
+
+All the bots share the one VPN, so they share one exit IP address.
+
 ## The shared Steam
 
 The bots run Steam client build 1689034492 (the VGUI client) from `/opt/catbot-shared-steam`. Its `steam.cfg` stops it from updating itself. Valve's current client doesn't work for this, and catpanel can't download the old one, so back it up:

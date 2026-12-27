@@ -135,6 +135,7 @@ netns_up() {
     probe iptables -t nat -C POSTROUTING -s "$peer/32" -o "$up" -j MASQUERADE || run iptables -t nat -A POSTROUTING -s "$peer/32" -o "$up" -j MASQUERADE
     probe iptables -C FORWARD -i "$veth" -o "$up" -j ACCEPT || run iptables -I FORWARD -i "$veth" -o "$up" -j ACCEPT
     probe iptables -C FORWARD -i "$up" -o "$veth" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || run iptables -I FORWARD -i "$up" -o "$veth" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    probe iptables -C FORWARD -i "$veth" ! -o "$up" -j REJECT || run iptables -I FORWARD -i "$veth" ! -o "$up" -j REJECT
 }
 
 netns_down() {
@@ -143,6 +144,7 @@ netns_down() {
     run iptables -t nat -D POSTROUTING -s "$peer/32" -o "$up" -j MASQUERADE || true
     run iptables -D FORWARD -i "$veth" -o "$up" -j ACCEPT || true
     run iptables -D FORWARD -i "$up" -o "$veth" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
+    run iptables -D FORWARD -i "$veth" ! -o "$up" -j REJECT || true
     run ip netns del "$ns" || true
     run ip link del "$veth" || true
 }

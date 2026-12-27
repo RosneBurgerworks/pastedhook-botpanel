@@ -73,9 +73,11 @@ test('helper --dry-run prints the bot.js netns commands for validated arguments 
     assert.deepEqual(lines.slice(0, 3), ['ip netns add catbotns7', 'ip link add veth7 type veth peer name vpeer7', 'ip link set vpeer7 netns catbotns7']);
     assert.ok(lines.includes('ip netns exec catbotns7 ip route add default via 10.200.7.1'));
     assert.ok(lines.includes('iptables -t nat -A POSTROUTING -s 10.200.7.2/32 -o lo -j MASQUERADE'));
+    assert.ok(lines.includes('iptables -I FORWARD -i veth7 \\! -o lo -j REJECT'), 'the kill switch: the bot sends only through its uplink');
     const down = runHelper('--dry-run', 'netns-down', '7', 'lo');
     assert.equal(down.code, 0, down.stderr);
     assert.match(down.stdout, /ip netns del catbotns7/);
+    assert.match(down.stdout, /iptables -D FORWARD -i veth7 \\! -o lo -j REJECT/);
     const mount = runHelper('--dry-run', 'overlay-mount', 'b3');
     assert.equal(mount.code, 0, mount.stderr);
     assert.match(mount.stdout, /mount -t overlay overlay -o lowerdir=\/opt\/catbot-shared-steam\\,upperdir=\/opt\/cathook\/steam-overlays\/b3\/upper/);

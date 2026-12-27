@@ -71,6 +71,15 @@
       "8.8.8.8"
     ],
     "require_vpn": true,
+    "vpn_interfaces": [
+      "nordlynx",
+      "nordtun",
+      "tun*",
+      "wg*",
+      "tailscale0",
+      "proton0"
+    ],
+    "tailscale": "tailscale",
     "nordvpn": "nordvpn",
     "sysfs_dir": "/sys/class/net",
     "route_file": "/proc/net/route"

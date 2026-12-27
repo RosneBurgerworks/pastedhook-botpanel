@@ -792,7 +792,7 @@ async function commandSetup(options) {
     let network = options.network !== undefined ? await setupAnswer(String(options.network), false, '', '', parseNetwork) : (fileConfig.network ? networkMode(current.network) : null);
     let vpnNote = '';
     if (!network) {
-        const vpn = upVpn();
+        const vpn = upVpn(current.network.vpn_interfaces);
         if (vpn) {
             network = 'vpn';
             vpnNote = ` (${vpn} is up)`;
@@ -1542,9 +1542,9 @@ async function askYesNo(question, fallback, interactive) {
     return answer === '' ? fallback : ['y', 'yes'].includes(answer);
 }
 
-function upVpn(sysfsDir = '/sys/class/net') {
+function upVpn(patterns, sysfsDir = '/sys/class/net') {
     try {
-        return vpnCandidates(listInterfaces(sysfsDir)).find((name) => interfaceUp(name, sysfsDir)) ?? null;
+        return vpnCandidates(listInterfaces(sysfsDir), patterns).find((name) => interfaceUp(name, sysfsDir)) ?? null;
     } catch {
         return null;
     }
