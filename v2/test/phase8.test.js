@@ -270,3 +270,38 @@ test('each bot has its own local.vdf, without the login cache of the shared one;
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('the bot config: configs/bot.conf goes to <cathook_root>/data/configs and configs when it differs, and is left alone when it is current', async () => {
+    const { botConfigText, installBotConfig } = await import('../lib/game.js');
+    const dir = tmp();
+    try {
+        const source = path.join(dir, 'bot.conf');
+        fs.writeFileSync(source, 'cat set made.up 1\n');
+        const root = path.join(dir, 'cathook');
+        fs.mkdirSync(path.join(root, 'data', 'configs'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'data', 'configs', 'bot.conf'), 'an older bot.conf\n');
+        const config = validateConfig({ paths: { state_dir: path.join(dir, 'state'), cathook_root: root }, game: { bot_config: source } });
+        const data = path.join(root, 'data', 'configs', 'bot.conf');
+        const plain = path.join(root, 'configs', 'bot.conf');
+        const first = installBotConfig(config);
+        assert.deepEqual(first.installed, [data, plain]);
+        assert.equal(fs.readFileSync(data, 'utf8'), 'cat set made.up 1\n');
+        assert.equal(fs.statSync(plain).mode & 0o777, 0o644);
+        assert.equal(botConfigText(first), `copied ${source} to ${data} and ${plain}; bots load it at their next start`);
+        const again = installBotConfig(config);
+        assert.equal(again.current, true);
+        assert.equal(botConfigText(again), `${data} is ${source}`);
+        fs.writeFileSync(source, 'cat set made.up 2\n');
+        fs.chmodSync(path.dirname(plain), 0o555);
+        const locked = installBotConfig(config);
+        fs.chmodSync(path.dirname(plain), 0o755);
+        assert.deepEqual(locked.installed, [data]);
+        assert.deepEqual(locked.unwritable, [plain]);
+        assert.match(botConfigText(locked), /is not writable for you$/);
+        assert.equal(installBotConfig(validateConfig({ paths: { cathook_root: root }, game: { bot_config: path.join(dir, 'none.conf') } })).missing, true);
+        assert.equal(installBotConfig(validateConfig({ paths: { cathook_root: root }, game: { install_bot_config: false } })).off, true);
+        assert.equal(validateConfig({}).game.bot_config, path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../configs/bot.conf'));
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

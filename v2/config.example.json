@@ -145,6 +145,8 @@
     "sound": false,
     "core_dumps": false,
     "gdb_crash_reports": false,
+    "bot_config": null,
+    "install_bot_config": true,
     "cathook_log_dir": "/tmp",
     "port_base": 30000,
     "port_stride": 10,

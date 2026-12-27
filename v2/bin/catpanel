@@ -18,7 +18,7 @@ import { legacyQueryResult } from '../lib/ipc.js';
 import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
 import { DEFAULT_IPCD, REPO_ROOT, ROOT_CONF, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, copySteamSeed, ensureIpcd, hostSteamRoot, networkMode, parseBots, parsePort, rootConfBody, rootConfEntries, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
 import { STEAM_UPDATE_BLOCK, blockSteamUpdates, steamInstalledVersion, steamRootReady, updatesBlocked, vguiVersionProblem } from '../lib/steam.js';
-import { cathookLibraryCandidates, resolveCathookLibrary } from '../lib/game.js';
+import { botConfigTargets, botConfigText, installBotConfig, cathookLibraryCandidates, resolveCathookLibrary } from '../lib/game.js';
 import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
@@ -492,6 +492,9 @@ const GENERAL_CHECKS = new Set(['web_password', 'ipc_binary']);
 async function startChecks(config) {
     if (!ensureIpcd(config, { quiet: true }))
         return false;
+    const botConfig = installBotConfig(config);
+    if (!botConfig.current && !botConfig.off)
+        console.log(`bot config: ${botConfigText(botConfig)}${botConfig.unwritable.length ? '; catpanel update copies it through sudo' : ''}`);
     const adopting = new Set(recordedBots(config));
     const bots = config.bots.autostart.filter((botId) => !adopting.has(botId));
     if (adopting.size)
@@ -714,6 +717,7 @@ async function commandUpdate(options) {
         }
     }
     let ok = await updateCathook(config, options, plan);
+    ok = await updateBotConfig(config, options, plan) && ok;
     ok = await updateNavmeshes(config, options, plan) && ok;
     if (plan) {
         console.log(`IPC server: ${config.ipc.binary !== DEFAULT_IPCD ? `${config.ipc.binary} (ipc.binary is set; not built by catpanel)` : needsBuild() ? 'would rebuild catpanel-ipcd' : 'catpanel-ipcd is up to date'}`);
@@ -825,6 +829,10 @@ async function commandSetup(options) {
         console.log('\nBuild');
         ready = ensureIpcd(config, { log: (line) => row('IPC server', line.replace(/^IPC server: /, '')) }) && ready;
         ready = buildCathook(config, batch) && ready;
+        const botConfig = installBotConfig(config);
+        if (botConfig.unwritable.length)
+            batch.add(`copy ${botConfig.source} to ${botConfig.unwritable.join(' and ')}`, botConfig.unwritable.map((target) => [batch.sudo, 'install', '-D', '-m', '0644', botConfig.source, target]));
+        row('bot config', botConfig.unwritable.length ? `${botConfigText(botConfig)}; copied in the root step` : botConfigText(botConfig));
         ready = await batch.run(options, interactive) && ready;
     } finally {
         batch.close();
@@ -1377,6 +1385,37 @@ async function commandDiscord(options) {
     default:
         throw new UsageError('discord needs status, set or clear');
     }
+}
+
+async function updateBotConfig(config, options, plan) {
+    const say = (line) => console.log(`bot config: ${line}`);
+    if (plan) {
+        const stale = config.game.install_bot_config && fs.existsSync(config.game.bot_config) ? botConfigTargets(config).filter((target) => !fs.existsSync(target) || !fs.readFileSync(target).equals(fs.readFileSync(config.game.bot_config))) : [];
+        say(stale.length ? `would copy ${config.game.bot_config} to ${stale.join(' and ')}` : config.game.install_bot_config ? `${botConfigTargets(config)[0]} is current` : 'game.install_bot_config is off');
+        return true;
+    }
+    const result = installBotConfig(config);
+    say(botConfigText(result));
+    if (!result.unwritable.length)
+        return !result.missing;
+    const steps = result.unwritable.map((target) => [config.root_helper.sudo, 'install', '-D', '-m', '0644', result.source, target]);
+    console.log('bot config: copying it there takes root, through sudo:');
+    for (const step of steps)
+        console.log(`  ${step.join(' ')}`);
+    const allowed = !options['no-root'] && (options.yes || (process.stdin.isTTY && await confirm('Run these now? sudo may ask for your password', true)));
+    if (!allowed) {
+        say('not copied; run the commands above');
+        return true;
+    }
+    for (const step of steps) {
+        const done = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
+        if (done.status !== 0) {
+            say(`sudo install failed (exit ${done.status})`);
+            return false;
+        }
+    }
+    say(`copied ${result.source} through sudo; bots load it at their next start`);
+    return true;
 }
 
 async function updateNavmeshes(config, options, plan) {

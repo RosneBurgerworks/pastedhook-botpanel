@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { expandHome } from './paths.js';
 
 const BUILT_IPCD = fileURLToPath(new URL('../ipc/build/catpanel-ipcd', import.meta.url));
+const REPO_BOT_CONFIG = fileURLToPath(new URL('../../configs/bot.conf', import.meta.url));
 
 export { expandHome };
 
@@ -134,6 +135,8 @@ export const SCHEMA = [
     opt('game.sound', 'boolean', false, 'Leave TF2 sound on (drops -nosound in textmode).'),
     opt('game.core_dumps', 'boolean', false, 'Run TF2 with ulimit -c unlimited and keep the core in the crash bundle (systemd-coredump stores it; catpanel copies it with coredumpctl dump). Cores are large: crash.keep_cores limits how many stay.'),
     opt('game.gdb_crash_reports', 'boolean', false, 'After a TF2 crash, write gdb.txt into the crash bundle: coredumpctl info, then gdb --batch on the core (info threads, info sharedlibrary, thread apply all bt), as bot.js did, but as you and not as root. Implies ulimit -c unlimited for TF2; the core is deleted afterwards unless game.core_dumps is on. Needs gdb and systemd-coredump.'),
+    opt('game.bot_config', 'path', null, 'cathook\'s bot settings, which every bot loads with cat_load bot from <cathook_root>/data/configs/bot.conf. Default: the repository\'s configs/bot.conf, which the old ./start installed at every start.', { nullable: true, derive: () => REPO_BOT_CONFIG }),
+    opt('game.install_bot_config', 'boolean', true, 'Copy game.bot_config to <cathook_root>/data/configs/bot.conf (where cathook reads it) and <cathook_root>/configs/bot.conf whenever it differs: at catpanel start, go and reload, in catpanel update and in setup, as the old ./start did. Bots load it at their next start.'),
     opt('game.cathook_log_dir', 'path', '/tmp', 'Directory inside the bot\'s jail where cathook writes cathook-<user>-<pid>.log (the jail\'s private /tmp). After a TF2 crash catpanel copies the newest one into the crash bundle through firejail --join, before the jail is torn down.'),
     opt('game.port_base', 'integer', 30000, 'Port block of bot 0; bot N uses base + N*stride: -port, tv_port = +1, clientport +2 .. +stride-1.', { min: 1024, max: 65535 }),
     opt('game.port_stride', 'integer', 10, 'Ports per bot.', { min: 10, max: 1000 }),

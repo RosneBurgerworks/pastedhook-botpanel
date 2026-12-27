@@ -321,3 +321,65 @@ export function writeTf2LaunchOptions(steamRoot, steamid32, launchOptions, roots
 export function applaunchScript({ launcher, display, xauthority = '' }) {
     return `DISPLAY=${shellWord(display)} XAUTHORITY="${bashDoubleQuoteEscape(xauthority)}" PULSE_SERVER="unix:/tmp/pulse.sock" "${bashDoubleQuoteEscape(launcher)}" -applaunch ${TF2_APP_ID}`;
 }
+
+export function botConfigTargets(config) {
+    return [path.join(config.paths.cathook_root, 'data', 'configs', 'bot.conf'), path.join(config.paths.cathook_root, 'configs', 'bot.conf')];
+}
+
+function sameContent(a, b) {
+    try {
+        const left = fs.statSync(a);
+        const right = fs.statSync(b);
+        return left.size === right.size && fs.readFileSync(a).equals(fs.readFileSync(b));
+    } catch {
+        return false;
+    }
+}
+
+function canWrite(dir) {
+    let current = path.resolve(dir);
+    while (!fs.existsSync(current) && path.dirname(current) !== current)
+        current = path.dirname(current);
+    try {
+        fs.accessSync(current, fs.constants.W_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export function installBotConfig(config) {
+    const source = config.game.bot_config;
+    const targets = botConfigTargets(config);
+    if (!config.game.install_bot_config)
+        return { source, targets, off: true, installed: [], unwritable: [] };
+    if (!source || !fs.existsSync(source))
+        return { source, targets, missing: true, installed: [], unwritable: [] };
+    const stale = targets.filter((target) => !sameContent(source, target) || (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink() ?? false));
+    const unwritable = stale.filter((target) => !canWrite(path.dirname(target)));
+    const installed = [];
+    for (const target of stale.filter((entry) => !unwritable.includes(entry))) {
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o755 });
+        const temporary = `${target}.${process.pid}.tmp`;
+        fs.copyFileSync(source, temporary);
+        fs.chmodSync(temporary, 0o644);
+        fs.renameSync(temporary, target);
+        installed.push(target);
+    }
+    return { source, targets, installed, unwritable, current: !stale.length };
+}
+
+export function botConfigText(result) {
+    if (result.off)
+        return 'game.install_bot_config is off, so the bots keep the bot.conf cathook has';
+    if (result.missing)
+        return `${result.source} does not exist, so the bots keep the bot.conf cathook has`;
+    if (result.current)
+        return `${result.targets[0]} is ${result.source}`;
+    const parts = [];
+    if (result.installed.length)
+        parts.push(`copied ${result.source} to ${result.installed.join(' and ')}; bots load it at their next start`);
+    if (result.unwritable.length)
+        parts.push(`${result.unwritable.join(' and ')} ${result.unwritable.length === 1 ? 'is' : 'are'} not writable for you`);
+    return parts.join('; ');
+}

@@ -15,6 +15,7 @@ import { readWebhook, validWebhook, webhookId } from './discord.js';
 import { API_KEY_PATTERN, readApiKey } from './bans.js';
 import { removeSecretFile, writeSecretFile } from './secrets.js';
 import { listBundles, readBundle, tailLines } from './crash.js';
+import { botConfigText, installBotConfig } from './game.js';
 import { updateConfigFile } from './config.js';
 import { applySettings, describeSettings, settingsText } from './settings.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection, selectionText } from '../web/view.js';
@@ -461,6 +462,9 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'])
         process.on(signal, () => shutdown(`signal ${signal}`));
 
+    const botConfig = installBotConfig(config);
+    if (botConfig.installed.length || botConfig.unwritable.length || botConfig.missing)
+        system.log[botConfig.unwritable.length || botConfig.missing ? 'warn' : 'info'](`bot config: ${botConfigText(botConfig)}${botConfig.unwritable.length ? '; catpanel update copies it through sudo' : ''}`);
     const adopted = await system.adoptRecorded();
     const adoptedIds = new Set(adopted.map((result) => botIdFromName(result.bot)));
     for (const botId of config.bots.autostart) {

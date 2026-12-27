@@ -55,6 +55,7 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 |---|---|
 | `./start`: packages, sysctl tuning, permissions, checks, start | ≈ `catpanel setup` and `catpanel start`; setup checks the tools (with the package manager's install command), the user-namespace and inotify sysctls (`/etc/sysctl.d/99-catpanel.conf`) and `firejail.config`, and runs the fixes through sudo when you say yes (C); preflight's `host` check reports the same |
 | `./update`: pull, build and install cathook, rebuild the IPC server and panel | ✓ `catpanel update`, with the navmeshes (C) |
+| `./start` installing the repository's `configs/bot.conf` (cathook's bot settings, `cat_load bot`) into `/opt/cathook/data/configs` and `/opt/cathook/configs` | ✓ `game.bot_config`, `game.install_bot_config`: copied when it differs at `catpanel start`, `go`, `reload`, in `update` and in setup (added 2026-12-27; missed when everything was first said to be ported) |
 | `./stop` | ✓ `catpanel stop` |
 
 ## Old panel bugs found while porting part C
