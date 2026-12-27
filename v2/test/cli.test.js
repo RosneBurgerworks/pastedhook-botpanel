@@ -320,3 +320,48 @@ test('catpanel reload --dry-run restarts the daemon and keeps the running bot wi
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+function catpanelInput(input, ...args) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', input, env: { PATH: process.env.PATH, HOME: os.homedir() }, timeout: 60000 });
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+test('catpanel accounts, discord and bans keep their state in files: generations per bot, and secrets in mode 0600 files that are never printed', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-cli-'));
+    try {
+        const shown = catpanel('accounts', '--dry-run', '--state-dir', dir);
+        assert.equal(shown.code, 0, shown.stderr);
+        assert.match(shown.stdout, /b1 +0 +accounts\.txt line 1/);
+        const moved = catpanel('accounts', 'b1', 'next', '--dry-run', '--state-dir', dir);
+        assert.equal(moved.code, 0, moved.stderr);
+        assert.match(moved.stdout, /b1: accounts generation 0 -> 1; no account for b1: it is on accounts generation 1, and .*accounts1\.txt does not exist/);
+        const json = JSON.parse(catpanel('accounts', '--dry-run', '--state-dir', dir, '--json').stdout);
+        assert.equal(json.bots[0].generation, 1);
+        assert.equal(json.bots[0].last_change.by, 'cli');
+        assert.equal(catpanel('accounts', 'b1', '100', '--dry-run', '--state-dir', dir).code, 2);
+        assert.equal(catpanel('accounts', 'b1', '0', '--dry-run', '--state-dir', dir).code, 0);
+
+        const webhook = 'https://discord.com/api/webhooks/123456789012345/made-up-cli-token_0123456789';
+        assert.equal(catpanelInput('https://example.com/not-a-webhook\n', 'discord', 'set', '--stdin', '--dry-run', '--state-dir', dir).code, 2);
+        const saved = catpanelInput(`${webhook}\n`, 'discord', 'set', '--stdin', '--dry-run', '--state-dir', dir);
+        assert.equal(saved.code, 0, saved.stderr);
+        const file = path.join(dir, 'fake', 'discord.webhook');
+        assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+        const status = catpanel('discord', '--dry-run', '--state-dir', dir);
+        assert.match(status.stdout, /webhook: 123456789012345, in /);
+        assert.ok(![saved.stdout, status.stdout, status.stderr].join('').includes('made-up-cli-token'), 'the token is never printed');
+        assert.match(catpanel('discord', 'clear', '--dry-run', '--state-dir', dir).stdout, /removed /);
+        assert.equal(fs.existsSync(file), false);
+
+        assert.equal(catpanelInput('not-a-key\n', 'bans', 'set-key', '--stdin', '--dry-run', '--state-dir', dir).code, 2);
+        const key = catpanelInput('0123456789abcdef0123456789abcdef\n', 'bans', 'set-key', '--stdin', '--dry-run', '--state-dir', dir);
+        assert.equal(key.code, 0, key.stderr);
+        assert.equal(fs.statSync(path.join(dir, 'fake', 'steam-web-api-key')).mode & 0o777, 0o600);
+        const bans = catpanel('bans', '--dry-run', '--state-dir', dir);
+        assert.match(bans.stdout, /ban tracker: off/);
+        assert.match(bans.stdout, /Steam Web API key: set in /);
+        assert.ok(!bans.stdout.includes('0123456789abcdef'), 'the key is never printed');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { botHome, botName } from './paths.js';
 import { steamRootReady, steamRuntimeScript } from './steam.js';
 import { tf2OverlayPath } from './game.js';
+import { withDiscord } from './discord.js';
 
 export const STEAM_LOCAL_DIRS = Object.freeze(['appcache', 'config', 'logs', 'package', 'userdata']);
 const STEAM_SKIP = new Set([...STEAM_LOCAL_DIRS, 'registry.vdf', 'steamapps', 'steamapps_old']);
@@ -116,7 +117,7 @@ export function prepareSteamLinks({ sharedRoot, steamRoot, home, log }) {
     return { ready, reason: ready ? null : `bot Steam root ${steamRoot} is incomplete` };
 }
 
-function writeIfChanged(file, body) {
+function writeIfChanged(file, body, mode = 0o644) {
     let current = null;
     try {
         current = fs.readFileSync(file, 'utf8');
@@ -124,10 +125,14 @@ function writeIfChanged(file, body) {
         if (error.code !== 'ENOENT')
             throw error;
     }
-    if (current === body)
+    if (current === body) {
+        if (mode === 0o600 && (fs.statSync(file).mode & 0o077))
+            fs.chmodSync(file, 0o600);
         return false;
+    }
     const temporary = `${file}.tmp`;
-    fs.writeFileSync(temporary, body, { mode: 0o644 });
+    fs.writeFileSync(temporary, body, { mode });
+    fs.chmodSync(temporary, mode);
     fs.renameSync(temporary, file);
     return true;
 }
@@ -168,7 +173,7 @@ export function withIpcServer(body, ipcName) {
     return lines.join('\n').replace(/^\n+/, '') + '\n';
 }
 
-export function ensureAutoexec({ cfgDir, sharedCfgDir, home, ipcName = LEGACY_IPC_SEGMENT }) {
+export function ensureAutoexec({ cfgDir, sharedCfgDir, home, ipcName = LEGACY_IPC_SEGMENT, discord = [] }) {
     ensureDirectory(cfgDir, home);
     let linked = 0;
     if (fs.existsSync(sharedCfgDir)) {
@@ -191,7 +196,7 @@ export function ensureAutoexec({ cfgDir, sharedCfgDir, home, ipcName = LEGACY_IP
         } else if (fs.existsSync(path.join(sharedCfgDir, name))) {
             body = fs.readFileSync(path.join(sharedCfgDir, name), 'utf8');
         }
-        writeIfChanged(file, withIpcServer(withRequiredLines(body, AUTOEXEC_LINES), ipcName));
+        writeIfChanged(file, withDiscord(withIpcServer(withRequiredLines(body, AUTOEXEC_LINES), ipcName), discord), discord.length ? 0o600 : 0o644);
     }
     return { linked };
 }
@@ -200,7 +205,7 @@ export function tf2InstallReady(dir) {
     return fs.existsSync(path.join(dir, 'tf_linux64'));
 }
 
-export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEGACY_IPC_SEGMENT }) {
+export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEGACY_IPC_SEGMENT, discord = [] }) {
     if (!tf2InstallReady(sharedTf2))
         return { ready: false, reason: `shared TF2 install ${sharedTf2} has no tf_linux64` };
     ensureDirectory(overlay, home);
@@ -222,9 +227,9 @@ export function prepareTf2Overlay({ sharedTf2, overlay, home, log, ipcName = LEG
     if (lstat(path.join(overlayTf, 'console.log'))?.isSymbolicLink())
         fs.unlinkSync(path.join(overlayTf, 'console.log'));
     ensureVideoconfig(path.join(overlayTf, 'videoconfig_linux.cfg'), home);
-    ensureAutoexec({ cfgDir: path.join(overlayTf, 'cfg'), sharedCfgDir: path.join(sharedTf, 'cfg'), home, ipcName });
+    ensureAutoexec({ cfgDir: path.join(overlayTf, 'cfg'), sharedCfgDir: path.join(sharedTf, 'cfg'), home, ipcName, discord });
     const ready = tf2InstallReady(overlay);
-    log('info', `TF2 overlay ${ready ? 'ready' : 'incomplete'} at ${overlay} (shared install ${sharedTf2}); autoexec: ${[...ipcSetupLines(ipcName), ...AUTOEXEC_LINES].join(' + ')}`);
+    log('info', `TF2 overlay ${ready ? 'ready' : 'incomplete'} at ${overlay} (shared install ${sharedTf2}); autoexec: ${[...ipcSetupLines(ipcName), ...AUTOEXEC_LINES, ...(discord.length ? ['Discord webhook settings'] : [])].join(' + ')}`);
     return { ready, reason: ready ? null : `TF2 overlay ${overlay} is incomplete` };
 }
 
@@ -264,7 +269,7 @@ export function prepareSteamOverlayLink({ merged, steamRoot, home, log }) {
     return { ready, reason: ready ? null : `overlay ${merged} does not hold a ready Steam root` };
 }
 
-export function prepareBotHome(config, botId, { log = () => {} } = {}) {
+export function prepareBotHome(config, botId, { log = () => {}, discord = [] } = {}) {
     const home = botHome(config, botId);
     fs.mkdirSync(config.paths.instances_dir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -278,7 +283,7 @@ export function prepareBotHome(config, botId, { log = () => {} } = {}) {
     const sdk64 = steam.ready ? ensureSteamSdk64({ steamRoot, home, log }) : { ready: false, reason: 'the bot Steam root is not ready' };
     let tf2 = { ready: false, reason: 'game.tf2_overlay is off' };
     if (config.game.tf2_overlay)
-        tf2 = prepareTf2Overlay({ sharedTf2: config.game.tf2_path, overlay: tf2OverlayPath(home), home, log, ipcName: config.ipc.name });
+        tf2 = prepareTf2Overlay({ sharedTf2: config.game.tf2_path, overlay: tf2OverlayPath(home), home, log, ipcName: config.ipc.name, discord });
     else
         ensureVideoconfig(path.join(home, 'videoconfig_linux.cfg'), home);
     return {

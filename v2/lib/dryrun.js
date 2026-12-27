@@ -87,6 +87,8 @@ export function createDryRunEnvironment(baseDir, { botIds = [1], steamStepMs = 1
         network: { sysfs_dir: dirs.sysfs, route_file: path.join(fake, 'route'), nordvpn: path.join(FAKE_DIR, 'nordvpn') },
         steam: { shared_root: dirs.shared, client_initialized_game_delay_seconds: 1, startup_hard_timeout_seconds: 30 },
         game: { tf2_path: dirs.tf2 },
+        discord: { webhook_file: path.join(fake, 'discord.webhook') },
+        ban_tracker: { api_key_file: path.join(fake, 'steam-web-api-key') },
         ipc: { name: dryRunSegment(baseDir), timeout_seconds: 30, query_interval_ms: 250 },
         restart: { delays_seconds: [1, 2, 4] },
         log: { debug: true }

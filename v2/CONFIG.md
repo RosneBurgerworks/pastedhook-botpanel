@@ -14,7 +14,7 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `paths.cathook_root` | path | `"/opt/cathook"` | CATHOOK_ROOT | cathook install root (bin/, data/, configs/, navmeshes/). Passed to TF2 as CATHOOK_ROOT and CATHOOK_ROOT_DIR. |
 | `paths.cathook_source` | path | derived |  | pastedhook (cathook) source tree that catpanel update pulls and builds. Default: the first with a CMakeLists.txt of <repo>/pastedhook and <repo>/../pastedhook, where the old ./update looked. |
 | `paths.cathook_build_dir` | path | derived |  | Where catpanel update keeps its own clone of paths.cathook_source (src/, checked out at the commit that tree is on, uncommitted changes left out) and the Textmode build (build/). pastedhook's CMake writes include/config.h and bin/ into the tree it builds, so building the bots' Textmode cathook in the source tree itself would change it. Default <state_dir>/cathook. |
-| `paths.accounts_file` | path | `"~/.config/catpanel/accounts.txt"` |  | Steam accounts, one login:password per line, # starts a comment; bot N uses the N-th account. Read at launch, never logged, never put on a command line. |
+| `paths.accounts_file` | path | `"~/.config/catpanel/accounts.txt"` |  | Steam accounts, one login:password per line, # starts a comment; bot N uses the N-th account. Read at launch, never logged, never put on a command line. Later accounts generations sit beside it, numbered as in the old panel (accounts.txt, then accounts1.txt, accounts2.txt, ...): a bot moved to generation G (by the ban tracker, or catpanel accounts) reads line N of the G-th file. The generation of each bot is kept in <state_dir>/generations.json. |
 | `web.bind` | string | `"127.0.0.1"` | CAT_IPC_BIND | Address the HTTP API listens on. The old panel listened on 0.0.0.0. |
 | `web.port` | integer | `7655` | CAT_IPC_PORT | HTTP API port; 0 picks a free port (written to <runtime_dir>/daemon.json). 7655 is the old panel's port, so use another one while both run. |
 | `web.auth_file` | path | `"~/.config/catpanel/auth.json"` |  | scrypt hash of the operator password (mode 0600), written by catpanel auth set-password. No file means browser login is refused; the CLI keeps working with the bearer token. |
@@ -133,6 +133,18 @@ One JSON file, default `~/.config/catpanel/config.json` (`--config FILE` overrid
 | `ipc.identity_timeout_seconds` | integer | `60` | CAT_IPC_IDENTITY_TIMEOUT_SECONDS | Restart a running bot whose IPC peer has had no Steam friend id this long; 0 disables. |
 | `ipc.missing_hard_limit_seconds` | integer | `180` | CAT_IPC_MISSING_HARD_LIMIT_SECONDS | Restart a running bot whose IPC peer has been missing or stale this long; 0 disables. |
 | `ipc.restart_unresponsive` | boolean | `true` |  | Restart a running bot whose IPC peer stays missing, stale or without a Steam id past missing_hard_limit_seconds or identity_timeout_seconds. Off: the bot is left running and logged as unresponsive. The old panel's Auto-restart nonresponsive bots box; settable from the UI. |
+| `ban_tracker.enabled` | boolean | `false` |  | Check the Steam accounts of running bots for bans, one bot every interval_seconds, as the old panel's Account ban tracker box did. With a Steam Web API key (api_key_file) it asks GetPlayerBans and GetPlayerSummaries; without one, or when the API fails, it reads the public profile page. A ban today, a new ban since the first check of that account, or a profile missing on two checks counts as confirmed. Settable from the UI. |
+| `ban_tracker.advance_generation` | boolean | `true` |  | On a confirmed ban, move the bot to its next accounts generation (the same line of the next accounts file) and restart it, as the old panel did; when that file has no line for the bot, it is stopped. Off: only report the ban. Settable from the UI. |
+| `ban_tracker.interval_seconds` | integer | `15` |  | Seconds between two checks; each check looks at the next running bot, so with 30 running bots each is checked every 30 intervals. Settable from the UI. |
+| `ban_tracker.recheck_seconds` | integer | `5` |  | A profile that is not found is checked again after this many seconds before it counts. |
+| `ban_tracker.api_key_file` | path | `"~/.config/catpanel/steam-web-api-key"` | CAT_STEAM_WEB_API_KEY | Steam Web API key, one line (catpanel bans set-key writes it, mode 0600). Never logged. |
+| `discord.webhook_file` | path | `"~/.config/catpanel/discord.webhook"` | CAT_DISCORD_WEBHOOK | Discord webhook URL, one line (catpanel discord set writes it, mode 0600). When it is set, every bot's autoexec gets cathook's discord settings after cat_load bot, as the old panel wrote them: reports from every bot, chat from discord.chat_bots. Read at each bot start; masked in the raw logs. |
+| `discord.chat_bots` | integer[] | `[1]` |  | Bots whose cathook relays chat to the webhook (discord.chat true); the old panel used b1 only. Every bot sends reports. |
+| `navmesh.sync` | boolean | `true` |  | catpanel update fetches the navmesh database and copies its .nav files into the TF2 maps directory, as the old ./update did. cathook's navparser reads <game dir>/maps/<map>.nav. |
+| `navmesh.repository` | string | `"https://github.com/GatoPotato658/catbot-database"` |  | Git repository of the navmesh database (the one the old ./update cloned); its "nav meshes" directory holds the .nav files. |
+| `navmesh.branch` | string | `"master"` |  | Branch of navmesh.repository. |
+| `navmesh.checkout_dir` | path | derived |  | catpanel's own shallow checkout of navmesh.repository, reset to the fetched branch on each update; a checkout with local changes is left as it is. Default <state_dir>/catbot-database (the old ./update used <repo>/catbot-database, which v2 leaves alone). |
+| `navmesh.maps_dir` | path | derived |  | Where the .nav files go. Default <game.tf2_path>/tf/maps, or <steam.steamapps_source>/common/Team Fortress 2/tf/maps while game.tf2_path is not mounted; bot overlays link tf/maps there. Only .nav files are written, and only when they differ. (The old ./update's CAT_UPDATE_HOST_NAVMESHES chose between /opt/steamapps and the host TF2, the same install behind a link.) |
 | `log.debug` | boolean | `false` | CAT_DEBUG_INJECTION | Write debug records (launch details, preload paths) to the structured logs. |
 | `log.max_bytes` | integer | `10485760` |  | Size at which a log file is rotated to <name>.1. |
 | `log.keep` | integer | `5` |  | Rotated generations kept per log file. |
@@ -159,7 +171,7 @@ Every `CAT_*` name that `catbot-ipc-web-panel-main/forever/bot.js` and `start` c
 | `CAT_CHUNKED_X_DISPLAY_PID_DIR` | mapped | `display.pid_dir` |  |
 | `CAT_DEBUG_INJECTION` | mapped | `log.debug` |  |
 | `CAT_DEFAULT_DISPLAY` | mapped | `display.shared_display` |  |
-| `CAT_DISCORD_WEBHOOK` | deferred | `discord.webhook` | Discord webhooks are a later phase; the old panel also read ../discord.webhook. |
+| `CAT_DISCORD_WEBHOOK` | mapped | `discord.webhook_file` | A secret, so v2 keeps it in a file that catpanel discord set writes (the old panel also read ../discord.webhook). The old panel wrote the URL unquoted, which the console splits at the colon and cuts at //; v2 quotes it. |
 | `CAT_DISPLAY` | mapped | `display.shared_display` | start used it for the visible-window display. |
 | `CAT_DISPLAY_BACKEND` | dropped |  | xpra\|xvfb for the shared display started by start. v2 starts only per-bot or chunked Xvfb; in shared mode the display is started outside v2. |
 | `CAT_DXVK_LOG_LEVEL` | mapped | `game.dxvk_log_level` |  |
@@ -220,7 +232,7 @@ Every `CAT_*` name that `catbot-ipc-web-panel-main/forever/bot.js` and `start` c
 | `CAT_STEAM_TXTMODE_TRIM_WEBHELPER` | obsolete |  | Read by bot.js but never used or exported. |
 | `CAT_STEAM_VGUI` | mapped | `steam.vgui` |  |
 | `CAT_STEAM_VGUI_TARGET_VERSION` | mapped | `steam.vgui_target_version` |  |
-| `CAT_STEAM_WEB_API_KEY` | deferred | `ban_tracker.steam_web_api_key` | Ban tracker is a later phase. |
+| `CAT_STEAM_WEB_API_KEY` | mapped | `ban_tracker.api_key_file` | A secret, so v2 keeps it in a file that catpanel bans set-key writes. |
 | `CAT_STEAMWEBHELPER_CLEANUP` | mapped | `steam.webhelper.cleanup` |  |
 | `CAT_STEAMWEBHELPER_CLEANUP_SECONDS` | mapped | `steam.webhelper.cleanup_seconds` |  |
 | `CAT_STEAM_WINDOW_OPTIONS` | mapped | `steam.window_options` |  |

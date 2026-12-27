@@ -16,7 +16,10 @@ export const RUNTIME_SETTINGS = Object.freeze([
     { key: 'restart.window_seconds', label: 'Failure window (s)', applies: 'next failure' },
     { key: 'restart.stable_seconds', label: 'Running this long clears the failures (s)', applies: 'next time a bot reaches running' },
     { key: 'game.fps_max', label: 'TF2 fps_max (0: no cap)', applies: 'next TF2 start' },
-    { key: 'game.low_priority', label: 'TF2 -low', applies: 'next TF2 start' }
+    { key: 'game.low_priority', label: 'TF2 -low', applies: 'next TF2 start' },
+    { key: 'ban_tracker.enabled', label: 'Account ban tracker', applies: 'now' },
+    { key: 'ban_tracker.advance_generation', label: 'Move a banned bot to its next accounts generation', applies: 'now' },
+    { key: 'ban_tracker.interval_seconds', label: 'Ban tracker: seconds between checks (one bot each)', applies: 'next check' }
 ]);
 
 const BY_KEY = new Map(RUNTIME_SETTINGS.map((setting) => [setting.key, setting]));

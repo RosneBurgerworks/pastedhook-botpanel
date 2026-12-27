@@ -10,6 +10,7 @@ import { createWeb, staticRoutes } from './web.js';
 import { readTail } from './log.js';
 import { IpcError, prepareCommand } from './ipc.js';
 import { readAccounts } from './accounts.js';
+import { accountFor, noAccountText } from './generations.js';
 import { updateConfigFile } from './config.js';
 import { applySettings, describeSettings, settingsText } from './settings.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection, selectionText } from '../web/view.js';
@@ -43,7 +44,7 @@ function listen(server, port, host) {
     });
 }
 
-export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFile = null, echo = null }) {
+export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFile = null, echo = null, fetch = undefined }) {
     const files = runtimeFiles(config);
     fs.mkdirSync(files.dir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(config.paths.logs_dir, { recursive: true, mode: 0o700 });
@@ -54,7 +55,7 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
     const token = crypto.randomBytes(24).toString('hex');
     fs.writeFileSync(files.token, `${token}\n`, { mode: 0o600 });
 
-    const system = createBotSystem({ config, mode, extraEnv, echo });
+    const system = createBotSystem({ config, mode, extraEnv, echo, ...(fetch === undefined ? {} : { fetch }) });
     const started = Date.now();
     let shuttingDown = null;
 
@@ -65,7 +66,7 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             system.runner(botId);
     };
     ensureSlots();
-    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bot_count: botCount, bots: [...system.runners.values()].sort((a, b) => a.botId - b.botId).map((bot) => bot.status()), displays: system.displays.status(), ipc: system.ipc.describe() });
+    const state = () => ({ daemon: { pid: process.pid, mode, version: VERSION, config_file: configFile, started_at: new Date(started).toISOString() }, bot_count: botCount, bots: [...system.runners.values()].sort((a, b) => a.botId - b.botId).map((bot) => ({ ...bot.status(), ban: system.bans.statusFor(bot.banView()) })), displays: system.displays.status(), ipc: system.ipc.describe() });
 
     async function ipcView() {
         const owners = new Map();
@@ -104,8 +105,13 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
         }
     }
 
-    function noAccount(botId, accounts) {
-        return `no account for b${botId}: ${config.paths.accounts_file} has ${accounts} line(s), and b${botId} uses line ${botId}`;
+    function missingAccount(botId) {
+        try {
+            const found = accountFor(config, botId);
+            return found.account ? null : noAccountText(botId, found);
+        } catch (error) {
+            return `no account for b${botId}: ${error.message}`;
+        }
     }
 
     function selected(body) {
@@ -124,12 +130,12 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             return { status: 400, body: { error: `restarting several bots needs confirm: "${CONFIRM_RESTART_ALL}"` } };
         if (mode !== 'dry' && !config.bots.real_launch)
             return { status: 409, body: { error: 'real launches are disabled (bots.real_launch is false)' } };
-        const accounts = accountCount();
         const done = [];
         const skipped = [];
         for (const botId of picked.ids) {
-            if (botId > accounts) {
-                skipped.push({ bot: `b${botId}`, reason: noAccount(botId, accounts) });
+            const missing = missingAccount(botId);
+            if (missing) {
+                skipped.push({ bot: `b${botId}`, reason: missing });
                 continue;
             }
             const bot = system.runner(botId);
@@ -305,14 +311,15 @@ export async function runDaemon({ config, mode = 'real', extraEnv = {}, configFi
             return { status: 409, body: { error: 'daemon is shutting down' } };
         if (action === 'restart' && mode !== 'dry' && !config.bots.real_launch)
             return { status: 409, body: { error: 'real launches are disabled until the supervised first real run (bots.real_launch is false); use catpanel start --dry-run for fake bots' } };
-        if (action === 'restart' && botId > accountCount())
-            return { status: 409, body: { error: noAccount(botId, accountCount()) } };
+        const missing = action === 'restart' ? missingAccount(botId) : null;
+        if (missing)
+            return { status: 409, body: { error: missing } };
         const bot = system.runner(botId);
         if (action === 'restart')
             bot.restart('restart requested over the API');
         else
             bot.stop('terminate requested over the API');
-        return { status: 202, body: bot.status() };
+        return { status: 202, body: { ...bot.status(), ban: system.bans.statusFor(bot.banView()) } };
     }
 
     const web = createWeb({ config, log: system.log, token, routes });

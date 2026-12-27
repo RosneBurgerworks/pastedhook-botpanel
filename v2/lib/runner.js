@@ -3,7 +3,9 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Supervisor, policyFromConfig, describeState } from './supervisor.js';
-import { readAccounts, accountForBot } from './accounts.js';
+import { accountFor, generationOf, noAccountText } from './generations.js';
+import { readWebhook, discordLines, relaysChat, webhookMasks } from './discord.js';
+import { maskText } from './secrets.js';
 import { prepareBotHome, tf2InstallReady } from './home.js';
 import { resolveUplink } from './network.js';
 import { steamSessionCommand, steamResetCommand, gameJoinCommand, jailPath, assertNoSecretInArgv } from './jail.js';
@@ -66,6 +68,8 @@ export class BotRunner extends EventEmitter {
         this.history = [];
         this.home = null;
         this.account = null;
+        this.accountInfo = null;
+        this.webhook = null;
         this.uplink = null;
         this.consoleTailer = null;
         this.stagedPreload = null;
@@ -78,7 +82,7 @@ export class BotRunner extends EventEmitter {
         this.adoptWatch = null;
         this.resetSteam = false;
         this.clearCaches = false;
-        this.noted = { vgui: null, unresponsive: null, update: null };
+        this.noted = { vgui: null, unresponsive: null, update: null, discord: null };
         this.raw = {
             steam: createRawLog(path.join(config.paths.logs_dir, `${this.name}.steam.log`), { maxBytes: config.log.max_bytes, keep: config.log.keep }),
             game: createRawLog(path.join(config.paths.logs_dir, `${this.name}.game.log`), { maxBytes: config.log.max_bytes, keep: config.log.keep })
@@ -134,6 +138,7 @@ export class BotRunner extends EventEmitter {
             adopted: Boolean(this.children.steam?.adopted || this.children.game?.adopted),
             ipc: summarizePeer(this.ipcPeer),
             home: this.home?.home ?? null,
+            account: this.accountView(),
             logs: { structured: this.logger.file, steam: this.raw.steam.file, game: this.raw.game.file }
         };
     }
@@ -249,11 +254,17 @@ export class BotRunner extends EventEmitter {
     async prepare() {
         if (this.mode !== 'dry' && !this.config.bots.real_launch)
             throw new Error('real launches are disabled (bots.real_launch is false until the supervised first real run, phase 7)');
-        const accounts = readAccounts(this.config.paths.accounts_file);
-        const account = accountForBot(accounts, this.botId);
-        if (!account)
-            throw new Error(`no account for ${this.name} in ${this.config.paths.accounts_file} (${accounts.length} accounts)`);
+        const found = accountFor(this.config, this.botId);
+        if (!found.account)
+            throw new Error(noAccountText(this.botId, found));
+        const account = found.account;
         this.account = account;
+        this.accountInfo = { generation: found.generation, file: path.basename(found.file), line: account.index };
+        const discord = readWebhook(this.config);
+        if (discord.error && this.noted.discord !== discord.error)
+            this.logger.warn(discord.error);
+        this.noted.discord = discord.error;
+        this.webhook = discord.url;
         this.holding = true;
         const network = await this.resolveNetwork();
         await this.ensureTf2();
@@ -261,13 +272,13 @@ export class BotRunner extends EventEmitter {
             await this.rootctl.overlayMount(this.name);
         const log = (level, message) => this.logger[level](message);
         try {
-            this.home = this.prepareHome(this.config, this.botId, { log });
+            this.home = this.prepareHome(this.config, this.botId, { log, discord: discordLines(this.webhook, relaysChat(this.config, this.botId)) });
         } catch (error) {
             if (!['EACCES', 'EPERM'].includes(error.code))
                 throw error;
             this.logger.warn(`bot home not writable (${error.message}); asking the root helper to chown it`);
             await this.rootctl.chownHome(this.name);
-            this.home = this.prepareHome(this.config, this.botId, { log });
+            this.home = this.prepareHome(this.config, this.botId, { log, discord: discordLines(this.webhook, relaysChat(this.config, this.botId)) });
         }
         if (!this.home.steamReady)
             throw new Error(this.home.steamReason || 'bot Steam root is not ready');
@@ -302,7 +313,7 @@ export class BotRunner extends EventEmitter {
             this.uplink = network.uplink;
             await this.rootctl.netnsUp(this.botId, network.uplink);
         }
-        this.logger.info(`prepared ${this.home.home}`, { account: account.index, overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript), uplink: this.uplink });
+        this.logger.info(`prepared ${this.home.home}`, { account: account.index, generation: found.generation, discord: Boolean(this.webhook), overlay: this.home.overlayReady, runtime: Boolean(this.home.runtimeScript), uplink: this.uplink });
         return { type: 'prepared' };
     }
 
@@ -458,13 +469,22 @@ export class BotRunner extends EventEmitter {
     }
 
     maskSecrets(line) {
-        let text = line;
         const secrets = this.account ? [[this.account.password(), '<password>'], [this.account.login, '<login>']] : [];
-        for (const [secret, mask] of secrets) {
-            if (secret && secret.length >= 3 && text.includes(secret))
-                text = text.split(secret).join(mask);
+        return maskText(line, [...secrets, ...webhookMasks(this.webhook)]);
+    }
+
+    accountView() {
+        if (this.holding && this.accountInfo)
+            return { ...this.accountInfo };
+        try {
+            return { generation: generationOf(this.config, this.botId), file: null, line: null };
+        } catch (error) {
+            return { generation: null, file: null, line: null, error: error.message };
         }
-        return text;
+    }
+
+    banView() {
+        return { botId: this.botId, name: this.name, state: this.state.name, steamid32: this.ipcPeer?.friendid || this.state.steamid32 || null, generation: this.accountInfo?.generation ?? 0 };
     }
 
     baseEnv() {
@@ -743,7 +763,10 @@ export class BotRunner extends EventEmitter {
         this.stagedPreload = record.staged_preload ?? null;
         this.consoleFile = record.console_file ?? null;
         try {
-            this.account = accountForBot(readAccounts(this.config.paths.accounts_file), this.botId);
+            const found = accountFor(this.config, this.botId);
+            this.account = found.account;
+            this.accountInfo = found.account ? { generation: found.generation, file: path.basename(found.file), line: found.account.index } : null;
+            this.webhook = readWebhook(this.config).url;
         } catch {
             this.account = null;
         }

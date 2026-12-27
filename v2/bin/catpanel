@@ -18,14 +18,20 @@ import { DEFAULT_IPCD, REPO_ROOT, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK
 import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
 import { readAccounts } from '../lib/accounts.js';
-import { expandHome } from '../lib/paths.js';
+import { botName, expandHome } from '../lib/paths.js';
 import { findExecutable } from '../lib/network.js';
 import { CONFIRM_RESTART_ALL, parseBotSelection } from '../web/view.js';
-import { updateConfigFile } from '../lib/config.js';
+import { getPath, updateConfigFile } from '../lib/config.js';
 import { applySettings, coerceSetting, describeSettings, isRuntimeSetting, RUNTIME_SETTINGS } from '../lib/settings.js';
 import { recordedBots } from '../lib/records.js';
 import { builtCathookLibrary, cathookBuildSteps, cathookSourceCandidates, describePull, findCathookSource, gitState, installCathook, pullFastForward, staleTargets, sudoInstallSteps, syncBuildCopy, writableDirectory } from '../lib/update.js';
 import { createInterface } from 'node:readline';
+import { accountFor, generationFile, generationHistory, generationOf, generationsPath, MAX_GENERATION, noAccountText, parseGeneration, setGeneration } from '../lib/generations.js';
+import { API_KEY_PATTERN, readApiKey } from '../lib/bans.js';
+import { readWebhook, validWebhook, webhookId } from '../lib/discord.js';
+import { removeSecretFile, writeSecretFile } from '../lib/secrets.js';
+import { copyNavmeshes, navmeshFiles, navmeshMapsDir, staleNavmeshes, sudoNavmeshSteps, syncNavmeshCheckout } from '../lib/navmesh.js';
+import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, kernelProblems, missingTools, packageManager, packageSteps, sysctlBody, sysctlSteps } from '../lib/host.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
@@ -37,13 +43,16 @@ usage: catpanel <command> [options]
 
 commands:
   setup                 once, for real runs: asks a few questions, writes the config, makes the accounts file
-                        private, builds catpanel-ipcd, sets the browser password, installs the root helper and its
-                        sudoers rule (sudo asks for your password), links ~/.local/bin/catpanel, then runs preflight
+                        private, checks the system packages, kernel settings and firejail.config and offers the sudo
+                        commands that fix them, builds catpanel-ipcd, sets the browser password, installs the root
+                        helper and its sudoers rule (sudo asks for your password), links ~/.local/bin/catpanel, then
+                        runs preflight
                         (--yes takes the defaults; --accounts FILE, --network vpn|no-vpn|host, --port N, --bots 1,2,
                         --password-stdin, --no-root)
   update                pull this repo and cathook (fast-forward only), build cathook (textmode, IPC) and install it
                         into <cathook_root>/bin when it changed, rebuild catpanel-ipcd, reinstall the root helper if it
-                        changed, then run preflight (--plan shows every step and changes nothing; --no-pull, --no-cathook,
+                        changed, copy the navmesh database's .nav files into the TF2 maps directory, then run preflight
+                        (--plan shows every step and changes nothing; --no-pull, --no-cathook, --no-navmesh,
                         --restart restarts a running panel, which stops its bots; --yes, --no-root)
   start                 start the daemon in the background (--foreground to stay attached); a real start first builds
                         catpanel-ipcd if needed and runs preflight for bots.autostart (--force skips both)
@@ -58,6 +67,12 @@ commands:
                         the config file, like the old panel's quota
   settings [KEY [VALUE]] show the settings the panel can change while it runs, or set one (the UI's Settings);
                         saved to the config file, and applied at once when the panel runs
+  accounts [<bots> <G>] show the accounts generation of each bot slot and the file it reads (accounts.txt, then
+                        accounts1.txt, ...), or move bots to generation G (a number, or next), as a ban does
+  bans [status]         the ban tracker: on or off, the Steam Web API key, and the last check of each bot
+  bans set-key          save a Steam Web API key (prompt, or --stdin); bans clear-key removes it
+  discord [status]      the Discord webhook the bots report to; discord set saves one (prompt, or --stdin), discord
+                        clear removes it; bots pick it up at their next start
   logs <bot>            print the last structured log records of a bot (-n N, default 40)
   dry-run               run one fake bot end to end in this process (--bot N, --hold S, --keep)
   preflight             read-only checks before a real start of one bot (--bot N, default 1; exit 1 when one fails)
@@ -102,7 +117,7 @@ function parseArgs(argv) {
             if (!valued.has(name))
                 throw new UsageError(`unknown option ${name}`);
             options[name.replace(/^-+/, '')] = value;
-        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin', '--plan', '--no-pull', '--no-cathook', '--restart', '--continued', '--keep-bots'].includes(arg)) {
+        } else if (['--dry-run', '--json', '--foreground', '--keep', '--stdin', '--help', '-h', '--yes', '--no-root', '--force', '--password-stdin', '--plan', '--no-pull', '--no-cathook', '--restart', '--continued', '--keep-bots', '--no-navmesh'].includes(arg)) {
             options[arg.replace(/^-+/, '')] = true;
         } else if (arg.startsWith('-')) {
             throw new UsageError(`unknown option ${arg}`);
@@ -758,6 +773,7 @@ async function commandUpdate(options) {
         }
     }
     let ok = await updateCathook(config, options, plan);
+    ok = await updateNavmeshes(config, options, plan) && ok;
     if (plan) {
         console.log(`IPC server: ${config.ipc.binary !== DEFAULT_IPCD ? `${config.ipc.binary} (ipc.binary is set; not built by catpanel)` : needsBuild() ? 'would rebuild catpanel-ipcd' : 'catpanel-ipcd is up to date'}`);
         const needs = rootHelperNeeds(config, tf2InstallReady(config.game.tf2_path));
@@ -833,6 +849,7 @@ async function commandSetup(options) {
     if (network === 'no-vpn')
         console.log('  note: without a VPN, Steam and the game servers see this host\'s own IP address');
     await setupAccounts(config.paths.accounts_file, interactive);
+    const systemDone = await setupSystem(config, options, interactive);
     if (!ensureIpcd(config))
         return EXIT.error;
     await setupPassword(config, options, interactive);
@@ -846,7 +863,7 @@ async function commandSetup(options) {
         ready &&= report.ok;
     }
     console.log(ready ? `\nready: run ${command} start${bots.length ? ` (it starts ${bots.map((id) => `b${id}`).join(', ')})` : ''}` : `\nfix the FAIL lines above, then run ${command} setup again`);
-    return rootDone ? EXIT.ok : EXIT.error;
+    return rootDone && systemDone ? EXIT.ok : EXIT.error;
 }
 
 async function commandDryRun(options) {
@@ -998,6 +1015,278 @@ async function commandAuth(options) {
     }
 }
 
+async function promptSecret(prompt) {
+    if (!process.stdin.isTTY)
+        throw new UsageError('no terminal to prompt on; pipe it in with --stdin');
+    return readSecret(prompt);
+}
+
+function botSlots(config) {
+    return Math.max(config.bots.count, ...config.bots.autostart, 1);
+}
+
+function changeText(entry) {
+    return entry ? `${new Date(entry.at).toLocaleString('sv-SE').slice(0, 16)}: ${entry.from} -> ${entry.to} (${entry.by}${entry.reason ? `, ${entry.reason}` : ''})` : '';
+}
+
+async function commandAccounts(options) {
+    const { config } = resolve(options);
+    const target = options.positional[1];
+    if (target === undefined) {
+        const bots = [];
+        for (let botId = 1; botId <= botSlots(config); ++botId) {
+            try {
+                const found = accountFor(config, botId);
+                bots.push({ bot: botName(botId), generation: found.generation, file: found.file, has_line: Boolean(found.account), file_exists: found.exists, last_change: generationHistory(config, botId).at(-1) ?? null });
+            } catch (error) {
+                bots.push({ bot: botName(botId), error: error.message });
+            }
+        }
+        if (options.json) {
+            console.log(JSON.stringify({ accounts_file: config.paths.accounts_file, generations_file: generationsPath(config), bots }, null, 2));
+            return EXIT.ok;
+        }
+        const rows = [['bot', 'generation', 'reads', 'last change']];
+        for (const row of bots)
+            rows.push(row.error ? [row.bot, '?', row.error, ''] : [row.bot, row.generation, `${path.basename(row.file)} ${row.has_line ? `line ${row.bot.slice(1)}` : row.file_exists ? '(no line for it)' : '(no such file)'}`, changeText(row.last_change)]);
+        printTable(rows);
+        console.log(`generation 0 is ${config.paths.accounts_file}; generation G reads the same line of the G-th file beside it (${path.basename(generationFile(config.paths.accounts_file, 1))}, ${path.basename(generationFile(config.paths.accounts_file, 2))}, ...)`);
+        return EXIT.ok;
+    }
+    const value = options.positional[2];
+    if (value === undefined)
+        throw new UsageError(`accounts <bots> <generation> needs a generation: a number from 0 to ${MAX_GENERATION}, or next`);
+    const picked = parseBotSelection(target, { count: config.bots.count });
+    if (picked.error)
+        throw new UsageError(picked.error);
+    for (const botId of picked.ids) {
+        const generation = parseGeneration(value, generationOf(config, botId));
+        if (generation === null || generation > MAX_GENERATION)
+            throw new UsageError(`the generation must be a number from 0 to ${MAX_GENERATION}, or next`);
+        const result = setGeneration(config, botId, generation, { reason: 'set with catpanel accounts', by: 'cli' });
+        const found = accountFor(config, botId, generation);
+        console.log(`${botName(botId)}: accounts generation ${result.previous} -> ${generation}${result.changed ? '' : ' (unchanged)'}; ${found.account ? `reads ${path.basename(found.file)} line ${botId}` : noAccountText(botId, found)}`);
+    }
+    console.log('a running bot keeps its account until its next start (catpanel restart <bots>)');
+    return EXIT.ok;
+}
+
+async function liveSetting(config, key) {
+    const daemon = daemonInfo(config);
+    if (!daemon.pid)
+        return { daemon, value: getPath(config, key) };
+    const view = await api(daemon, 'GET', '/api/settings');
+    return { daemon, value: view.settings.find((setting) => setting.key === key)?.value ?? getPath(config, key) };
+}
+
+async function commandBans(options) {
+    const action = options.positional[1] ?? 'status';
+    const { config } = resolve(options);
+    const file = config.ban_tracker.api_key_file;
+    switch (action) {
+    case 'set-key': {
+        const key = String(options.stdin ? await readFirstStdinLine() : await promptSecret('Steam Web API key: ')).trim();
+        if (!API_KEY_PATTERN.test(key)) {
+            console.error('catpanel: a Steam Web API key is 32 hexadecimal characters (https://steamcommunity.com/dev/apikey); nothing changed');
+            return EXIT.usage;
+        }
+        writeSecretFile(file, key);
+        console.log(`Steam Web API key saved in ${file} (mode 0600); the ban tracker uses it from its next check`);
+        return EXIT.ok;
+    }
+    case 'clear-key':
+        console.log(removeSecretFile(file) ? `removed ${file}; the ban tracker reads public profile pages` : `no key in ${file}`);
+        return EXIT.ok;
+    case 'status': {
+        let key;
+        try {
+            key = readApiKey(config);
+        } catch (error) {
+            key = { key: null, error: `cannot read ${file} (${error.code ?? error.message})` };
+        }
+        const { daemon, value: enabled } = await liveSetting(config, 'ban_tracker.enabled');
+        const state = daemon.pid ? await api(daemon, 'GET', '/api/state') : null;
+        const bots = (state?.bots ?? []).map((bot) => ({ bot: bot.bot, generation: bot.account?.generation ?? null, ...bot.ban }));
+        if (options.json) {
+            console.log(JSON.stringify({ enabled, running: Boolean(daemon.pid), api_key: key.key ? 'set' : key.error ? 'invalid' : 'not set', api_key_file: file, bots }, null, 2));
+            return EXIT.ok;
+        }
+        console.log(`ban tracker: ${enabled ? 'on' : 'off'} (catpanel settings ban_tracker.enabled ${enabled ? 'false' : 'true'} turns it ${enabled ? 'off' : 'on'}); on a confirmed ban the bot ${config.ban_tracker.advance_generation ? 'moves to its next accounts generation' : 'only gets reported (ban_tracker.advance_generation is off)'}`);
+        console.log(`Steam Web API key: ${key.key ? `set in ${file}` : key.error ? key.error : 'not set, so it reads public profile pages (catpanel bans set-key)'}`);
+        if (!daemon.pid) {
+            console.log('catpanel is not running, so nothing is checked');
+            return EXIT.ok;
+        }
+        if (!bots.length) {
+            console.log('bots: none started');
+            return EXIT.ok;
+        }
+        const rows = [['bot', 'generation', 'ban check', 'checked', 'last ban']];
+        for (const bot of bots)
+            rows.push([bot.bot, bot.generation ?? '?', `${bot.status}${bot.reason ? ` (${bot.reason})` : ''}`, bot.checked_at ? new Date(bot.checked_at).toLocaleTimeString('sv-SE') : '-', bot.last_ban ? `generation ${bot.last_ban.generation}: ${bot.last_ban.reason}` : '']);
+        printTable(rows);
+        return EXIT.ok;
+    }
+    default:
+        throw new UsageError('bans needs status, set-key or clear-key');
+    }
+}
+
+async function commandDiscord(options) {
+    const action = options.positional[1] ?? 'status';
+    const { config } = resolve(options);
+    const file = config.discord.webhook_file;
+    switch (action) {
+    case 'set': {
+        const url = String(options.stdin ? await readFirstStdinLine() : await promptSecret('Discord webhook URL: ')).trim();
+        if (!validWebhook(url)) {
+            console.error('catpanel: that is not a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>); nothing changed');
+            return EXIT.usage;
+        }
+        writeSecretFile(file, url);
+        console.log(`webhook ${webhookId(url)} saved in ${file} (mode 0600); each bot gets it at its next start (catpanel restart all applies it now)`);
+        return EXIT.ok;
+    }
+    case 'clear':
+        console.log(removeSecretFile(file) ? `removed ${file}; each bot drops its Discord settings at its next start` : `no webhook in ${file}`);
+        return EXIT.ok;
+    case 'status': {
+        const webhook = readWebhook(config);
+        const chat = config.discord.chat_bots.map((id) => botName(id)).join(', ') || 'no bot';
+        if (options.json) {
+            console.log(JSON.stringify({ file, set: Boolean(webhook.url), webhook_id: webhook.url ? webhookId(webhook.url) : null, error: webhook.error, open: webhook.open, chat_bots: config.discord.chat_bots }, null, 2));
+            return webhook.error ? EXIT.error : EXIT.ok;
+        }
+        console.log(`webhook: ${webhook.error ?? (webhook.url ? `${webhookId(webhook.url)}, in ${file}${webhook.open ? `; ${webhook.open}` : ''}` : 'not set (catpanel discord set)')}`);
+        console.log(`chat relay: ${chat} (discord.chat_bots); reports: every bot; applied at each bot start`);
+        return webhook.error ? EXIT.error : EXIT.ok;
+    }
+    default:
+        throw new UsageError('discord needs status, set or clear');
+    }
+}
+
+async function updateNavmeshes(config, options, plan) {
+    const say = (line) => console.log(`navmeshes: ${line}`);
+    if (options['no-navmesh'] || !config.navmesh.sync) {
+        say(options['no-navmesh'] ? 'skipped (--no-navmesh)' : 'navmesh.sync is off');
+        return true;
+    }
+    const checkout = syncNavmeshCheckout(config, { plan, fetch: !options['no-pull'] });
+    say(checkout.note);
+    if (!checkout.usable)
+        return !checkout.failed;
+    const { files, skipped, missing, dir } = navmeshFiles(config.navmesh.checkout_dir);
+    if (missing) {
+        say(`the checkout has no ${dir}; nothing to copy`);
+        return false;
+    }
+    if (skipped.length)
+        say(`left out ${skipped.length} entries that are not plain .nav files: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ', ...' : ''}`);
+    const mapsDir = navmeshMapsDir(config);
+    if (!fs.existsSync(mapsDir)) {
+        say(`${mapsDir} does not exist (is TF2 installed?); nothing copied`);
+        return plan;
+    }
+    const stale = staleNavmeshes(files, mapsDir);
+    if (!stale.length) {
+        say(`${mapsDir} has all ${files.length} navmeshes of the database`);
+        return true;
+    }
+    const direct = writableDirectory(mapsDir);
+    if (plan) {
+        say(`would copy ${stale.length} of ${files.length} navmeshes into ${mapsDir}${direct ? '' : ' through sudo'}`);
+        return true;
+    }
+    if (direct) {
+        copyNavmeshes(stale, mapsDir);
+        say(`copied ${stale.length} of ${files.length} navmeshes into ${mapsDir} (the others were current); bots load them at the next map`);
+        return true;
+    }
+    const [step] = sudoNavmeshSteps(config.root_helper.sudo, stale, mapsDir);
+    console.log(`navmeshes: ${mapsDir} is not writable for you; copying takes root, through sudo:`);
+    console.log(`  ${step.slice(0, 7).join(' ')} <${stale.length} .nav files from ${dir}>`);
+    const allowed = !options['no-root'] && (options.yes || (process.stdin.isTTY && await confirm('Run it now? sudo may ask for your password', true)));
+    if (!allowed) {
+        say('not copied; run update again from a terminal to allow it');
+        return true;
+    }
+    const result = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
+    if (result.status !== 0) {
+        say(`sudo install failed (${result.error ? result.error.message : `exit ${result.status}`})`);
+        return false;
+    }
+    say(`copied ${stale.length} of ${files.length} navmeshes into ${mapsDir}`);
+    return true;
+}
+
+async function runRootSteps(what, steps, options, interactive, hint = null) {
+    console.log(`  to ${what}, setup runs through sudo:`);
+    for (const step of steps)
+        console.log(`    ${step.join(' ')}`);
+    if (options['no-root'] || !await confirm('  Run these now? sudo may ask for your password', interactive)) {
+        console.log('  skipped; run them yourself');
+        return true;
+    }
+    for (const step of steps) {
+        const result = spawnSync(step[0], step.slice(1), { stdio: 'inherit' });
+        if (result.status !== 0) {
+            console.error(`catpanel: ${step.slice(1, 3).join(' ')} failed (${result.error ? result.error.message : `exit ${result.status}`})${hint ? `; ${hint}` : ''}; the steps after it did not run`);
+            return false;
+        }
+    }
+    return true;
+}
+
+async function withTempFile(name, body, work) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-setup-'));
+    try {
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, body, { mode: 0o644 });
+        return await work(file);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+async function setupSystem(config, options, interactive) {
+    const sudo = config.root_helper.sudo;
+    let ok = true;
+    const missing = missingTools(config);
+    if (!missing.length) {
+        console.log('system: every tool catpanel uses is installed (firejail, Xvfb, git, cmake, make, a C++ compiler' + (config.network.isolate ? ', ip, iptables)' : ')'));
+    } else {
+        console.log(`system: missing ${missing.map((item) => `${item.tool} (${item.why})`).join(', ')}`);
+        const manager = packageManager();
+        if (manager)
+            ok = await runRootSteps(`install them with ${manager.name}`, packageSteps(manager, missing, sudo), options, interactive, manager.hint) && ok;
+        else
+            console.log('  no pacman, apt-get, dnf, zypper, apk or xbps-install here; install them yourself');
+    }
+    const kernel = kernelProblems();
+    if (!kernel.length) {
+        console.log('kernel: user namespaces and inotify limits suit the bots');
+    } else {
+        for (const item of kernel)
+            console.log(`kernel: ${item.key} is ${item.value}, wants ${item.exact ? '' : 'at least '}${item.want} (${item.why})`);
+        ok = await withTempFile('99-catpanel.conf', sysctlBody(kernel), (file) => runRootSteps(`write ${SYSCTL_FILE} and apply it`, sysctlSteps(sudo, file), options, interactive)) && ok;
+    }
+    let firejailText = null;
+    try {
+        firejailText = fs.readFileSync(FIREJAIL_CONFIG, 'utf8');
+    } catch {
+    }
+    const firejail = firejailText === null ? [] : firejailConfigProblems(firejailText, { isolate: config.network.isolate });
+    if (!firejail.length) {
+        console.log(`firejail: ${firejailText === null ? `no ${FIREJAIL_CONFIG}, so its defaults apply` : `${FIREJAIL_CONFIG} suits the bots`}`);
+    } else {
+        for (const item of firejail)
+            console.log(`firejail: ${FIREJAIL_CONFIG}: ${item.text}`);
+        ok = await withTempFile('firejail.config', fixedFirejailConfig(firejailText), (file) => runRootSteps(`change ${FIREJAIL_CONFIG} (the old one is kept as ${FIREJAIL_CONFIG}.catpanel.bak)`, firejailSteps(sudo, file), options, interactive)) && ok;
+    }
+    return ok;
+}
+
 function ipcRows(view) {
     const peers = view.snapshot?.peers ?? [];
     return [['id', 'bot', 'pid', 'name', 'friendid', 'beat', 'server', 'map'], ...peers.map((peer) => [
@@ -1140,6 +1429,9 @@ async function main(argv) {
     case 'setup': return commandSetup(options);
     case 'bots': return commandBots(options);
     case 'settings': return commandSettings(options);
+    case 'accounts': return commandAccounts(options);
+    case 'bans': return commandBans(options);
+    case 'discord': return commandDiscord(options);
     case 'update': return commandUpdate(options);
     case 'config': return commandConfig(options);
     case 'auth': return commandAuth(options);

@@ -83,6 +83,25 @@ function ipcColumns(ipc) {
     };
 }
 
+export function banText(ban) {
+    if (!ban || ban.status === 'off')
+        return '-';
+    return `${ban.status}${ban.reason ? ` (${ban.reason})` : ''}`;
+}
+
+export function banClass(ban) {
+    if (ban?.status === 'confirmed' || ban?.status === 'error')
+        return 'state-bad';
+    if (ban?.status === 'suspicious')
+        return 'state-busy';
+    return '';
+}
+
+export function banTitle(ban) {
+    const last = ban?.last_ban;
+    return last ? `accounts generation ${last.generation} banned at ${last.at}: ${last.reason}` : '';
+}
+
 export function botRows(state, now = Date.now()) {
     const bots = [...(state?.bots ?? [])].sort((a, b) => Number(a.bot.slice(1)) - Number(b.bot.slice(1)));
     return bots.map((status) => ({
@@ -98,6 +117,10 @@ export function botRows(state, now = Date.now()) {
         display: status.display ?? '-',
         pids: [status.pids?.steam, status.pids?.game].map((pid) => pid ?? '-').join(' / '),
         ipc: ipcColumns(status.ipc),
+        generation: status.account?.generation === null || status.account?.generation === undefined ? '-' : String(status.account.generation),
+        ban: banText(status.ban),
+        banClass: banClass(status.ban),
+        banTitle: banTitle(status.ban),
         actions: actionsFor(status)
     }));
 }

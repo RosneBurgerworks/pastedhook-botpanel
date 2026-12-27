@@ -44,7 +44,7 @@ test('preflight in a dry-run world: everything passes once a browser password is
     const checks = byName(report);
     assert.match(checks.network.detail, /catbotns1 out through nordlynx; nordvpn status says Connected/);
     assert.match(checks.root_helper.detail, /recorded, not run/);
-    assert.equal(report.checks.map((entry) => entry.check).join(' '), 'real_launch web_password ipc_binary accounts steam_seed steam_vgui tf2 tf2_libraries cathook game_log network root_helper tools jail netns display old_panel');
+    assert.equal(report.checks.map((entry) => entry.check).join(' '), 'real_launch web_password ipc_binary accounts steam_seed steam_vgui tf2 tf2_libraries cathook game_log network root_helper tools jail netns display host discord ban_tracker old_panel');
     assert.match(checks.steam_vgui.detail, /build 1689034492, the VGUI client/);
     assert.match(checks.tf2_libraries.detail, /not checked: not a dynamic executable/);
     const text = JSON.stringify(report);

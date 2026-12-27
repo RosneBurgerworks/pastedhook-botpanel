@@ -51,7 +51,7 @@ async function guarded(action, done) {
 }
 
 const rowNodes = new Map();
-const COLUMNS = 18;
+const COLUMNS = 20;
 
 function setText(node, text) {
     if (node.textContent !== text)
@@ -79,12 +79,15 @@ function ensureRow(name) {
 
 function updateRow(entry, row) {
     const values = [row.bot, row.label, row.for, row.reason, row.starts, row.failures, row.display, row.pids,
-        row.ipc.id, row.ipc.name, row.ipc.friendid, row.ipc.beat, row.ipc.server, row.ipc.map, row.ipc.team, row.ipc.cls, row.ipc.health, row.ipc.score];
+        row.ipc.id, row.ipc.name, row.ipc.friendid, row.ipc.beat, row.ipc.server, row.ipc.map, row.ipc.team, row.ipc.cls, row.ipc.health, row.ipc.score, row.generation, row.ban];
     values.forEach((value, index) => setText(entry.cells[index], value));
     if (entry.cells[1].className !== row.stateClass)
         entry.cells[1].className = row.stateClass;
     entry.cells[1].title = row.reason;
     entry.cells[3].title = row.reason;
+    if (entry.cells[19].className !== row.banClass)
+        entry.cells[19].className = row.banClass;
+    entry.cells[19].title = row.banTitle;
     entry.buttons.start.disabled = !row.actions.start;
     entry.buttons.restart.disabled = !row.actions.restart;
     entry.buttons.stop.disabled = !row.actions.stop;

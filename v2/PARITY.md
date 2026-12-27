@@ -9,7 +9,7 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | old panel | what it does | v2 |
 |---|---|---|
 | login (`/api/auth`, express-session) | one password for the panel | ✓ scrypt hash, sessions, CSRF, rate limit (phase 4) |
-| bot table | state and IPC data per bot | ✓ (phase 6); ban columns ✗ (C) |
+| bot table | state and IPC data per bot | ✓ (phase 6), with the accounts generation and the ban check of each bot (C) |
 | per-bot Restart and Terminate | | ✓ |
 | Restart all | starts every bot slot | ✓ Start all, and Restart all with a typed confirmation (`restart-all`) |
 | Terminate all | | ✓ Stop all, typed confirmation |
@@ -19,7 +19,7 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | bot numbers | per row only | ✓ `b5`, `5`, `1-32`, `b1-b32`, `1,4,7` and `all` in the start box, `catpanel restart`, `catpanel terminate` and setup; bots without an account line are named and skipped |
 | IPC console (`/api/direct`: exec, exec_all, query, squery, echo) | | ✓ UI exec and exec all, `catpanel ipc console` with the old JSON lines |
 | auto-restart toggle (`#autorestart-bots`, `/api/bot/:bot/autorestart`) | restart bots that stop answering | ✓ `ipc.restart_unresponsive`, in the UI's Settings; the daemon decides, where the old box worked only while a browser had the page open |
-| ban tracker toggle and data (`#ban-tracker-enabled`, Steam Web API key) | | ✗ (C) |
+| ban tracker toggle and data (`#ban-tracker-enabled`, Steam Web API key) | checks running bots' Steam accounts, one every 15 s | ✓ `ban_tracker.enabled` in the UI's Settings, the ban check column, `catpanel bans`; the key in a 0600 file (`catpanel bans set-key`); a confirmed ban moves the bot to its next accounts generation (C) |
 | Steam login timeout (`auto_restart_steam_if_not_logged_within`, 60 s, `#steam-login-timeout`) | restart a Steam that has not logged in | ✓ `steam.login_timeout_seconds` (60), in the UI's Settings; an update download starts the count again |
 | runtime settings (`/api/config/:option`, saved in `ch-settings.json`) | change settings from the UI without a restart | ✓ Settings in the UI, `GET`/`POST /api/settings`, `catpanel settings KEY VALUE`; applied at once and saved to the config file |
 | `/api/health`, `/api/state`, `/api/list` | | ✓ |
@@ -43,9 +43,9 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 | Steam `--reset` path | ✓ after a Steam Runtime or library error the retry runs the jailed `steam --reset` first |
 | clearing old Steam logs before a start | ✓ `steam.clear_logs` |
 | TF2 launch through Steam (`-applaunch 440`) | ✗ (later, on request); v2 starts TF2 directly in the jail |
-| account generations (`accounts<N>.txt`) | ✗ (C) |
-| Discord webhooks | ✗ (C) |
-| navmesh sync | ✗ (C), in `catpanel update` |
+| account generations (`accounts<N>.txt`) | ✓ the same files beside `paths.accounts_file`; each bot's generation kept in `<state_dir>/generations.json` across panel restarts (the old panel kept it in memory, so a restart put a banned bot back on its banned account); `catpanel accounts` (C) |
+| Discord webhooks | ✓ the old `cat set discord.*` lines after `cat_load bot` (reports from every bot, chat from `discord.chat_bots`, b1), the URL quoted; in a 0600 file (`catpanel discord set`), masked in the raw logs (C) |
+| navmesh sync | ✓ in `catpanel update`: v2's own shallow checkout of the database, its plain `.nav` files copied into the TF2 maps directory when they differ (C) |
 | gdb crash reports, crash dumps | ✗ (phase 8, crash bundles) |
 | synthetic hardware identity in the txtmode Steam shim | — out of scope: hardware-fingerprint spoofing |
 
@@ -53,13 +53,21 @@ The user, after `bot 5` started only b5: "this is why u have to create it from s
 
 | old | v2 |
 |---|---|
-| `./start`: packages, sysctl tuning, permissions, checks, start | ≈ `catpanel setup` and `catpanel start` (system packages and sysctl ✗, C) |
-| `./update`: pull, build and install cathook, rebuild the IPC server and panel | ✓ `catpanel update` (navmeshes ✗, C) |
+| `./start`: packages, sysctl tuning, permissions, checks, start | ≈ `catpanel setup` and `catpanel start`; setup checks the tools (with the package manager's install command), the user-namespace and inotify sysctls (`/etc/sysctl.d/99-catpanel.conf`) and `firejail.config`, and runs the fixes through sudo when you say yes (C); preflight's `host` check reports the same |
+| `./update`: pull, build and install cathook, rebuild the IPC server and panel | ✓ `catpanel update`, with the navmeshes (C) |
 | `./stop` | ✓ `catpanel stop` |
+
+## Old panel bugs found while porting part C
+
+- Ban tracker, API path: a ban counted when `DaysSinceLastBan` was 0, but Steam reports 0 for an account with no bans too, so with `CAT_STEAM_WEB_API_KEY` set every clean account counted as banned. v2 needs a ban today (bans on record and 0 days), or more bans than at the first check of that account.
+- Ban tracker, profile page: `/0\s+day\(s\)\s+since\s+last\s+ban/` also matches "10 day(s)", "20 day(s)" and so on, so a ban 10, 20 or 30 days old counted as new. v2 anchors the 0.
+- Discord: `cat set discord.chat.webhook https://...` unquoted reaches cathook's `cat set` (`args.Arg(3)`) cut at the colon, and the console reads `//` as the start of a comment, so the webhook was never set. v2 quotes it.
+- Account generations lived in memory only (see above).
+- `./start` ran `pacman -Sy`, a partial upgrade on Arch. v2's setup runs `pacman -S --needed` and says to run `pacman -Syu` first when a package is not found.
 
 ## Order
 
 - **A, done 2026-12-24: running many bots.** Bot slots (`bots.count`) shown idle in the table and set from the UI or the CLI, saved to the config file; ranges and lists (`1-32`, `b1-b32`, `1,4,7`, `all`) in the start box, `catpanel restart`, `catpanel terminate` and setup; Start all; Restart all with a typed confirmation; `scheduler.max_starting` (the old max concurrent bots, 3); bots without an account line refused up front.
 - **B, done 2026-12-26: running them unattended.** Settings changed from the UI and saved (`lib/settings.js`); the Steam login timeout and the login-UI timeout; the auto-restart toggle; keeping bots across a panel restart (`catpanel stop --keep-bots`, `catpanel reload`, adoption after a crash); the remaining `bot.js` checks (webhelper cleanup, VGUI warning, `ldd`, `--reset`, log clearing).
-- **C: the extras.** Ban tracker, Discord webhooks, account generations, navmesh sync, system packages in setup.
+- **C, done 2026-12-27: the extras.** Ban tracker, Discord webhooks, account generations, navmesh sync, system packages and sysctls in setup.
 - **Phase 8:** crash bundles and metrics.

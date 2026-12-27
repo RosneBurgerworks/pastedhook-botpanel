@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readAccounts, accountForBot } from './accounts.js';
+import { accountFor } from './generations.js';
+import { readWebhook, webhookId } from './discord.js';
+import { readApiKey } from './bans.js';
+import { secretFileOpen } from './secrets.js';
+import { FIREJAIL_CONFIG, kernelProblems, firejailConfigProblems } from './host.js';
 import { readAuthFile } from './auth.js';
 import { pidAlive, displayPlan } from './display.js';
 import { cathookLibraryCandidates, checkGameLibraries, resolveCathookLibrary, lineBufferLibrary, LINE_BUFFER_CANDIDATES } from './game.js';
@@ -18,6 +22,7 @@ export const HOST = Object.freeze({
     shmDir: '/dev/shm',
     oldPanelPidFile: '/tmp/ncat-cathook-webpanel.pid',
     oldIpcServerPidFile: '/tmp/cat-ipc-server.pid',
+    firejailConfig: FIREJAIL_CONFIG,
     steamappsTarget: STEAMAPPS_TARGET,
     repoHelper: null,
     envPath: null,
@@ -108,22 +113,66 @@ export function rootHelperNeeds(config, tf2Visible) {
 }
 
 function accountsCheck(config, botId) {
-    const file = config.paths.accounts_file;
     const name = botName(botId);
+    let found;
     let stat;
-    let accounts;
     try {
-        stat = fs.statSync(file);
-        accounts = readAccounts(file);
+        found = accountFor(config, botId);
+        stat = found.exists ? fs.statSync(found.file) : null;
     } catch (error) {
-        return ['fail', error.code === 'ENOENT' ? `${file} does not exist; paths.accounts_file must name the login:password file` : `cannot read ${file} (${error.code ?? 'error'})`];
+        return ['fail', error.code ? `cannot read the accounts file (${error.code})` : error.message];
     }
+    const file = found.file;
+    if (!found.exists)
+        return ['fail', found.generation ? `${name} is on accounts generation ${found.generation}, and ${file} does not exist; add it, or move ${name} back with catpanel accounts ${name} 0` : `${file} does not exist; paths.accounts_file must name the login:password file`];
+    const label = found.generation ? `${file} (accounts generation ${found.generation})` : file;
     const mode = (stat.mode & 0o777).toString(8);
-    if (!accountForBot(accounts, botId))
-        return ['fail', `${file} has ${accounts.length} account(s), none for ${name}, which uses account ${botId}`];
+    if (!found.account)
+        return ['fail', `${label} has ${found.count} account(s), none for ${name}, which uses account ${botId}`];
     if (stat.mode & 0o077)
-        return ['warn', `${file} has an account for ${name} but is mode ${mode}, readable by other users; run chmod 600 ${file}`];
-    return ['ok', `${file} (mode ${mode}) has an account for ${name}`];
+        return ['warn', `${label} has an account for ${name} but is mode ${mode}, readable by other users; run chmod 600 ${file}`];
+    return ['ok', `${label} (mode ${mode}) has an account for ${name}`];
+}
+
+function discordCheck(config) {
+    const webhook = readWebhook(config);
+    if (webhook.error)
+        return ['warn', webhook.error];
+    if (!webhook.url)
+        return ['ok', `no webhook in ${webhook.file}; the bots get no Discord settings`];
+    if (webhook.open)
+        return ['warn', webhook.open];
+    return ['ok', `webhook ${webhookId(webhook.url)}: reports from every bot, chat from ${config.discord.chat_bots.map((id) => botName(id)).join(', ') || 'no bot'}`];
+}
+
+function banTrackerCheck(config) {
+    if (!config.ban_tracker.enabled)
+        return ['ok', 'ban_tracker.enabled is off'];
+    let api;
+    try {
+        api = readApiKey(config);
+    } catch (error) {
+        return ['warn', `cannot read ${config.ban_tracker.api_key_file} (${error.code ?? error.message})`];
+    }
+    if (api.error)
+        return ['warn', api.error];
+    if (!api.key)
+        return ['ok', 'on, without a Steam Web API key: it reads public profile pages (catpanel bans set-key adds a key)'];
+    const open = secretFileOpen(config.ban_tracker.api_key_file);
+    return open ? ['warn', open] : ['ok', `on, with the Steam Web API key in ${config.ban_tracker.api_key_file}`];
+}
+
+function hostCheck(config, host) {
+    const kernel = kernelProblems(host.procDir);
+    let firejail = [];
+    try {
+        firejail = firejailConfigProblems(fs.readFileSync(host.firejailConfig, 'utf8'), { isolate: config.network.isolate });
+    } catch {
+    }
+    const problems = [...kernel.map((item) => `${item.key} is ${item.value}, wants ${item.exact ? '' : 'at least '}${item.want} (${item.why})`), ...firejail.map((item) => `${host.firejailConfig}: ${item.text}`)];
+    if (!problems.length)
+        return ['ok', `kernel settings and ${host.firejailConfig} suit the bots`];
+    return [firejail.some((item) => item.fatal) ? 'fail' : 'warn', `${problems.join('; ')}; catpanel setup fixes this`];
 }
 
 async function librariesCheck(config, host) {
@@ -287,6 +336,9 @@ export async function runPreflight(config, { botId = 1, mode = 'real', host = {}
         add('ports', portsCheck(config, botId, system.procDir));
     }
     add('display', displayCheck(config, botId));
+    add('host', mode === 'dry' ? ['ok', 'dry run: not checked'] : hostCheck(config, system));
+    add('discord', discordCheck(config));
+    add('ban_tracker', banTrackerCheck(config));
     add('old_panel', oldPanelCheck(config, system));
     return { bot: name, ok: !checks.some((entry) => entry.status === 'fail'), checks };
 }

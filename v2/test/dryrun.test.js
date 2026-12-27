@@ -8,6 +8,8 @@ import { mergeConfig, validateConfig } from '../lib/config.js';
 import { createBotSystem } from '../lib/system.js';
 import { pidAlive } from '../lib/display.js';
 import { buildIpcd } from './helpers/ipc.js';
+import { generationFile, generationOf } from '../lib/generations.js';
+import { tf2OverlayPath } from '../lib/game.js';
 
 buildIpcd();
 
@@ -321,6 +323,50 @@ test('ipc.restart_unresponsive off leaves a bot whose IPC peer is lost running; 
         assert.match(bot.state.reason, /^IPC lost: IPC peer missing or stale/);
         const log = fs.readFileSync(bot.logger.file, 'utf8');
         assert.match(log, /left running because ipc\.restart_unresponsive is off/);
+    } finally {
+        await bots.close();
+        fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('a confirmed ban moves a fake bot to its next accounts generation: it restarts on accounts1.txt, with the Discord webhook quoted in its autoexec and masked everywhere', async () => {
+    const baseDir = tmp();
+    const environment = createDryRunEnvironment(baseDir, { botIds: [1] });
+    fs.writeFileSync(generationFile(environment.config.paths.accounts_file, 1), 'dryrun_second_account:made-up-second-password\n', { mode: 0o600 });
+    const webhook = 'https://discord.com/api/webhooks/123456789012345/made-up-dry-run-token_0123456789';
+    fs.writeFileSync(environment.config.discord.webhook_file, `${webhook}\n`, { mode: 0o600 });
+    const config = validateConfig(mergeConfig({ ...environment.config, bots: { ...environment.config.bots, autostart: [] } }, { ban_tracker: { enabled: true } }));
+    let banned = false;
+    const requests = [];
+    const fetch = async (url) => {
+        requests.push(url);
+        return { url, status: 200, text: async () => (banned ? '<div>1 VAC ban on record</div><div>0 day(s) since last ban</div>' : '<div>a normal profile</div>') };
+    };
+    const bots = createBotSystem({ config, mode: 'dry', extraEnv: environment.env, fetch });
+    const bot = bots.runner(1);
+    try {
+        bot.start('ban test');
+        await bot.waitFor((state) => state.name === 'running', 60000);
+        assert.deepEqual(bot.status().account, { generation: 0, file: 'accounts.txt', line: 1 });
+        await bots.bans.update();
+        assert.equal(bots.bans.statusFor(bot.banView()).status, 'ok');
+        assert.match(requests[0], /^https:\/\/steamcommunity\.com\/profiles\/7656119[0-9]+$/);
+        const autoexec = path.join(tf2OverlayPath(bot.home.home), 'tf', 'cfg', 'cat_autoexec_textmode.cfg');
+        assert.ok(fs.readFileSync(autoexec, 'utf8').includes(`cat set discord.chat.webhook "${webhook}"`));
+        assert.equal(fs.statSync(autoexec).mode & 0o777, 0o600);
+        banned = true;
+        bots.bans.nextAt = 0;
+        await bots.bans.update();
+        await bot.waitFor((state) => state.name === 'running' && bot.status().account.generation === 1, 60000);
+        assert.deepEqual(bot.status().account, { generation: 1, file: 'accounts1.txt', line: 1 });
+        assert.equal(generationOf(bots.config, 1), 1);
+        assert.equal(bots.bans.statusFor(bot.banView()).last_ban.reason, 'banned today (0 days since the last ban)');
+        const daemonLog = fs.readFileSync(bots.log.file, 'utf8');
+        assert.match(daemonLog, /ban tracker: b1 on accounts generation 0 \(Steam id 7656119[0-9]+\): banned today/);
+        assert.match(daemonLog, /b1: moved to accounts generation 1 \(accounts1\.txt line 1\) because banned today/);
+        const everything = [bot.logger.file, bot.raw.steam.file, bot.raw.game.file, bots.log.file].map((file) => fs.readFileSync(file, 'utf8')).join('\n');
+        for (const secret of ['made-up-dry-run-token', 'made-up-second-password', 'dryrun_second_account'])
+            assert.ok(!everything.includes(secret), `${secret} is not logged`);
     } finally {
         await bots.close();
         fs.rmSync(baseDir, { recursive: true, force: true });

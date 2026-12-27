@@ -169,6 +169,26 @@
     "missing_hard_limit_seconds": 180,
     "restart_unresponsive": true
   },
+  "ban_tracker": {
+    "enabled": false,
+    "advance_generation": true,
+    "interval_seconds": 15,
+    "recheck_seconds": 5,
+    "api_key_file": "~/.config/catpanel/steam-web-api-key"
+  },
+  "discord": {
+    "webhook_file": "~/.config/catpanel/discord.webhook",
+    "chat_bots": [
+      1
+    ]
+  },
+  "navmesh": {
+    "sync": true,
+    "repository": "https://github.com/GatoPotato658/catbot-database",
+    "branch": "master",
+    "checkout_dir": null,
+    "maps_dir": null
+  },
   "log": {
     "debug": false,
     "max_bytes": 10485760,

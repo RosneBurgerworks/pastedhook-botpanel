@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { createLogger } from './log.js';
 import { DisplayPool } from './display.js';
 import { RootCtl } from './rootctl.js';
@@ -6,6 +7,8 @@ import { BotRunner } from './runner.js';
 import { botName } from './paths.js';
 import { IpcServer, matchPeers, readNspids, readProcTable } from './ipc.js';
 import { recordedBots } from './records.js';
+import { BanTracker } from './bans.js';
+import { accountFor, generationOf, noAccountText, setGeneration } from './generations.js';
 
 const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
 
@@ -18,7 +21,7 @@ export function schedulerOptions(config) {
     };
 }
 
-export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = null, startIpc = true }) {
+export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = null, startIpc = true, fetch = mode === 'dry' ? null : globalThis.fetch }) {
     const logOptions = { dir: config.paths.logs_dir, debug: config.log.debug, maxBytes: config.log.max_bytes, keep: config.log.keep, echo };
     const log = createLogger({ ...logOptions, name: 'daemon' });
     const forward = (level, message, extra) => log[level](message, extra);
@@ -62,6 +65,36 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
         onGrant: (botId, attempt) => runners.get(botId)?.dispatch({ type: 'slot_granted', attempt })
     });
 
+    function advanceGeneration(botId, { reason, generation }) {
+        const bot = runners.get(botId);
+        const next = Math.max(generationOf(current, botId), generation + 1);
+        setGeneration(current, botId, next, { reason, by: 'ban tracker', line: botId });
+        const found = accountFor(current, botId, next);
+        if (found.account) {
+            log.warn(`b${botId}: moved to accounts generation ${next} (${path.basename(found.file)} line ${botId}) because ${reason}; restarting it`, { bot: `b${botId}`, generation: next });
+            bot?.restart(`accounts generation ${next}: ${reason}`);
+        } else {
+            log.error(`b${botId}: moved to accounts generation ${next} because ${reason}, but ${noAccountText(botId, found)}; stopping it`, { bot: `b${botId}`, generation: next });
+            bot?.stop(`banned (${reason}); ${noAccountText(botId, found)}`);
+        }
+        return { generation: next, account: Boolean(found.account) };
+    }
+
+    const bans = new BanTracker({
+        getConfig: () => current,
+        bots: () => [...runners.values()].map((bot) => bot.banView()),
+        onConfirmed: (botId, info) => {
+            try {
+                advanceGeneration(botId, info);
+            } catch (error) {
+                log.error(`b${botId}: moving to the next accounts generation failed: ${error.message}`);
+            }
+        },
+        log: { warn: (message, extra) => log.warn(message, extra) },
+        fetch
+    });
+    bans.start();
+
     function runner(botId) {
         if (!Number.isSafeInteger(botId) || botId < 1 || botId > 200)
             throw new Error(`invalid bot id ${botId}`);
@@ -87,6 +120,7 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
     }
 
     async function close(timeoutMs = 30000, { keepBots = false } = {}) {
+        bans.close();
         const kept = keepBots ? [...runners.values()].filter((bot) => bot.detach()) : [];
         await stopAll(timeoutMs);
         scheduler.close();
@@ -149,5 +183,5 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
             bot.applyConfig(next);
     }
 
-    return { get config() { return current; }, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc, applyConfig, adoptRecorded };
+    return { get config() { return current; }, mode, log, displays, rootctl, ipc, scheduler, runners, runner, drop, stopAll, close, summary, pollIpc, applyConfig, adoptRecorded, bans, advanceGeneration };
 }
