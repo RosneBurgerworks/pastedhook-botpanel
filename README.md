@@ -21,14 +21,31 @@
 
 ## What you need
 
-- Linux (developed on Arch Linux) and Node.js 22 or newer. There are no npm packages to install.
-- These programs: firejail, Xvfb, git, cmake, make and a C++20 compiler. With network namespaces you also need `ip` and `iptables`, plus sudo for the few steps that need root.
+- Linux (developed on Arch Linux; see [Debian 13](#debian-13) for Debian) and Node.js 22 or newer. There are no npm packages to install.
+- These programs: firejail, Xvfb, git, cmake, make and a C++20 compiler, and the SDL2, Boost and Freetype headers to build cathook. With network namespaces you also need `ip` and `iptables`, plus sudo for the few steps that need root.
 - Steam with TF2 installed for your user.
 - The VGUI Steam client, build 1689034492, in `/opt/catbot-shared-steam` (see [The shared Steam](#the-shared-steam)).
 - The pastedhook (cathook) source next to this repository, in `../pastedhook`, to build cathook from.
 - Steam accounts for the bots.
 
-`catpanel setup` checks all of this and shows the commands that fix whatever is missing.
+`catpanel setup` checks all of this and shows the commands that fix whatever is missing. It knows pacman, apt-get, dnf, zypper, apk and xbps-install.
+
+### Debian 13
+
+So far catpanel has only run on Arch Linux. On Debian 13, a few things come first:
+
+1. **Node.js:** Debian ships Node.js 20. Install 22 or newer, for example from NodeSource.
+2. **Steam:** Steam needs 32-bit packages and the contrib and non-free sections. Enable those sections in your apt sources, then:
+   ```bash
+   sudo dpkg --add-architecture i386
+   sudo apt update
+   sudo apt install steam-installer
+   ```
+   Start Steam once, log in, and install TF2.
+3. **sudo:** if you set a root password when installing Debian, your user can't use sudo yet. Run `usermod -aG sudo <your user>` as root, then log in again.
+4. **The shared Steam:** copy its backup from a machine that has it (see [The shared Steam](#the-shared-steam)) to `~/.local/state/catpanel/`.
+
+Then `v2/bin/catpanel setup` installs the rest with apt-get. That's firejail, xvfb, iproute2, iptables, git, cmake, make and g++, and for cathook, libsdl2-dev, libboost-dev and libfreetype-dev. Setup also restores the shared Steam from the backup.
 
 ## Getting started
 

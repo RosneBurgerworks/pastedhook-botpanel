@@ -337,3 +337,25 @@ test('setup system checks: missing tools map to the packages of the package mana
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('cathook build headers: SDL2, Boost and Freetype are looked for in the include dirs and map to each package manager\'s package', async () => {
+    const { BUILD_HEADERS, PACKAGE_MANAGERS, missingHeaders } = await import('../lib/host.js');
+    const dir = tmp();
+    try {
+        assert.deepEqual(missingHeaders([dir]).map((item) => item.tool), ['SDL2', 'Boost', 'Freetype']);
+        fs.mkdirSync(path.join(dir, 'SDL2'));
+        fs.writeFileSync(path.join(dir, 'SDL2', 'SDL.h'), '');
+        fs.mkdirSync(path.join(dir, 'freetype2'));
+        fs.writeFileSync(path.join(dir, 'freetype2', 'ft2build.h'), '');
+        const missing = missingHeaders([dir]);
+        assert.deepEqual(missing.map((item) => item.tool), ['Boost']);
+        const apt = PACKAGE_MANAGERS.find((manager) => manager.name === 'apt');
+        assert.deepEqual(packageSteps(apt, missingHeaders([path.join(dir, 'none')]), 'sudo').at(-1), ['sudo', 'apt-get', 'install', '-y', '--no-install-recommends', 'libsdl2-dev', 'libboost-dev', 'libfreetype-dev']);
+        assert.deepEqual(packageSteps(PACKAGE_MANAGERS.find((manager) => manager.name === 'pacman'), missing, 'sudo'), [['sudo', 'pacman', '-S', '--needed', '--noconfirm', 'boost']]);
+        for (const manager of PACKAGE_MANAGERS)
+            for (const header of BUILD_HEADERS)
+                assert.ok(manager.packages[header.tool], `${manager.name} has a package for ${header.tool}`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

@@ -17,13 +17,24 @@ export const TOOLS = Object.freeze([
     { tool: 'c++', why: 'building catpanel-ipcd (C++20) and cathook', commands: () => ['c++', 'g++', 'clang++'] }
 ]);
 
+export const BUILD_HEADERS = Object.freeze([
+    { tool: 'SDL2', why: 'building cathook', files: ['SDL2/SDL.h'] },
+    { tool: 'Boost', why: 'building cathook', files: ['boost/version.hpp'] },
+    { tool: 'Freetype', why: 'building cathook', files: ['freetype2/ft2build.h'] }
+]);
+export const INCLUDE_DIRS = Object.freeze(['/usr/include', '/usr/local/include']);
+
+export function missingHeaders(includeDirs = INCLUDE_DIRS) {
+    return BUILD_HEADERS.filter((item) => !item.files.some((file) => includeDirs.some((dir) => fs.existsSync(path.join(dir, file)))));
+}
+
 export const PACKAGE_MANAGERS = Object.freeze([
-    { name: 'pacman', command: 'pacman', install: ['pacman', '-S', '--needed', '--noconfirm'], hint: 'if pacman cannot find a package, run sudo pacman -Syu first', packages: { firejail: 'firejail', Xvfb: 'xorg-server-xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc' } },
-    { name: 'apt', command: 'apt-get', refresh: ['apt-get', 'update'], install: ['apt-get', 'install', '-y', '--no-install-recommends'], packages: { firejail: 'firejail', Xvfb: 'xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'g++' } },
-    { name: 'dnf', command: 'dnf', install: ['dnf', '-y', 'install'], packages: { firejail: 'firejail', Xvfb: 'xorg-x11-server-Xvfb', ip: 'iproute', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc-c++' } },
-    { name: 'zypper', command: 'zypper', install: ['zypper', '--non-interactive', 'install', '--no-recommends'], packages: { firejail: 'firejail', Xvfb: 'xorg-x11-server-Xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc-c++' } },
-    { name: 'apk', command: 'apk', install: ['apk', 'add', '--no-cache'], packages: { firejail: 'firejail', Xvfb: 'xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'g++' } },
-    { name: 'xbps', command: 'xbps-install', install: ['xbps-install', '-Sy'], packages: { firejail: 'firejail', Xvfb: 'xorg-server-xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc' } }
+    { name: 'pacman', command: 'pacman', install: ['pacman', '-S', '--needed', '--noconfirm'], hint: 'if pacman cannot find a package, run sudo pacman -Syu first', packages: { firejail: 'firejail', Xvfb: 'xorg-server-xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc', SDL2: 'sdl2', Boost: 'boost', Freetype: 'freetype2' } },
+    { name: 'apt', command: 'apt-get', refresh: ['apt-get', 'update'], install: ['apt-get', 'install', '-y', '--no-install-recommends'], packages: { firejail: 'firejail', Xvfb: 'xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'g++', SDL2: 'libsdl2-dev', Boost: 'libboost-dev', Freetype: 'libfreetype-dev' } },
+    { name: 'dnf', command: 'dnf', install: ['dnf', '-y', 'install'], packages: { firejail: 'firejail', Xvfb: 'xorg-x11-server-Xvfb', ip: 'iproute', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc-c++', SDL2: 'SDL2-devel', Boost: 'boost-devel', Freetype: 'freetype-devel' } },
+    { name: 'zypper', command: 'zypper', install: ['zypper', '--non-interactive', 'install', '--no-recommends'], packages: { firejail: 'firejail', Xvfb: 'xorg-x11-server-Xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc-c++', SDL2: 'libSDL2-devel', Boost: 'boost-devel', Freetype: 'freetype2-devel' } },
+    { name: 'apk', command: 'apk', install: ['apk', 'add', '--no-cache'], packages: { firejail: 'firejail', Xvfb: 'xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'g++', SDL2: 'sdl2-dev', Boost: 'boost-dev', Freetype: 'freetype-dev' } },
+    { name: 'xbps', command: 'xbps-install', install: ['xbps-install', '-Sy'], packages: { firejail: 'firejail', Xvfb: 'xorg-server-xvfb', ip: 'iproute2', iptables: 'iptables', git: 'git', cmake: 'cmake', make: 'make', 'c++': 'gcc', SDL2: 'SDL2-devel', Boost: 'boost-devel', Freetype: 'freetype-devel' } }
 ]);
 
 export const KERNEL_SETTINGS = Object.freeze([

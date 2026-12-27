@@ -37,7 +37,7 @@ import { removeSecretFile, writeSecretFile } from '../lib/secrets.js';
 import { crashesDir, listBundles, readBundle } from '../lib/crash.js';
 import { backupSeed, restoreSeed, seedArchives, seedVersion } from '../lib/seed.js';
 import { copyNavmeshes, navmeshFiles, navmeshMapsDir, staleNavmeshes, sudoNavmeshSteps, syncNavmeshCheckout } from '../lib/navmesh.js';
-import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, hidepidHides, kernelProblems, missingTools, packageManager, packageSteps, procHidepid, sysctlBody, sysctlSteps } from '../lib/host.js';
+import { FIREJAIL_CONFIG, SYSCTL_FILE, firejailConfigProblems, firejailSteps, fixedFirejailConfig, hidepidHides, kernelProblems, missingHeaders, missingTools, packageManager, packageSteps, procHidepid, sysctlBody, sysctlSteps } from '../lib/host.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const DRY_RUN_STATE = path.join(os.homedir(), '.local', 'state', 'catpanel-dry-run');
@@ -641,6 +641,13 @@ async function updateCathook(config, options, plan) {
             return false;
         if (!findExecutable('cmake')) {
             say('cmake is not installed, so cathook cannot be built');
+            return false;
+        }
+        const headers = missingHeaders();
+        if (headers.length) {
+            const manager = packageManager();
+            const packages = manager ? headers.map((item) => manager.packages[item.tool]).filter(Boolean) : [];
+            say(`building it needs the ${headers.map((item) => item.tool).join(', ')} headers${packages.length ? `: ${config.root_helper.sudo} ${manager.install.join(' ')} ${packages.join(' ')}` : ''} (catpanel setup installs them); nothing was built`);
             return false;
         }
         for (const step of steps) {
@@ -1603,7 +1610,7 @@ async function askPassword(config, options, interactive) {
 }
 
 function planSystem(config, batch) {
-    const missing = missingTools(config);
+    const missing = [...missingTools(config), ...(findCathookSource(config) ? missingHeaders() : [])];
     if (!missing.length) {
         row('tools', 'all there');
     } else {
@@ -1759,6 +1766,11 @@ function buildCathook(config, batch) {
         return true;
     }
     const source = findCathookSource(config);
+    const headers = source ? missingHeaders() : [];
+    if (headers.length) {
+        row('cathook', `not installed; building it needs the ${headers.map((item) => item.tool).join(', ')} headers, which the root step was to install`);
+        return false;
+    }
     if (!source) {
         row('cathook', `not installed, and no source tree in ${cathookSourceCandidates(config).join(' or ')}; put pastedhook there (or set paths.cathook_source) and run catpanel update`);
         return false;
