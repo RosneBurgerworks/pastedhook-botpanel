@@ -298,3 +298,24 @@ export function webhelperExtras(table, steamRootPid, { comm, keep = new Set() })
     extras.delete(main);
     return { main, extras: [...extras].filter((pid) => !keep.has(pid)).reverse() };
 }
+
+export const STEAM_UPDATE_BLOCK = Object.freeze(['BootStrapperInhibitAll=Enable', 'BootStrapperForceSelfUpdate=False']);
+
+export function updatesBlocked(steamRoot) {
+    try {
+        return /^\s*BootStrapperInhibitAll\s*=\s*enable\s*$/im.test(fs.readFileSync(path.join(steamRoot, 'steam.cfg'), 'utf8'));
+    } catch {
+        return false;
+    }
+}
+
+export function blockSteamUpdates(steamRoot) {
+    const file = path.join(steamRoot, 'steam.cfg');
+    let lines = [];
+    try {
+        lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() && !/^\s*BootStrapper(InhibitAll|ForceSelfUpdate)\s*=/i.test(line));
+    } catch {
+    }
+    fs.writeFileSync(`${file}.tmp`, `${[...lines, ...STEAM_UPDATE_BLOCK].join('\n')}\n`, { mode: 0o644 });
+    fs.renameSync(`${file}.tmp`, file);
+}

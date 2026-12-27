@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { V2_ROOT } from './dryrun.js';
 import { expandHome } from './paths.js';
 import { parseBotSelection } from '../web/view.js';
+import { blockSteamUpdates } from './steam.js';
 
 export const REPO_ROOT = path.resolve(V2_ROOT, '..');
 export const REPO_HELPER = path.join(V2_ROOT, 'helper', 'catpanel-root');
@@ -154,7 +155,7 @@ export function commandLink({ home = os.homedir(), envPath = process.env.PATH ??
 }
 
 export const ROOT_CONF = '/etc/catpanel/root.conf';
-export const SEED_EXCLUDES = Object.freeze(['steamapps', 'steamapps_old', 'userdata', 'config', 'logs', 'appcache']);
+export const SEED_EXCLUDES = Object.freeze(['steamapps', 'steamapps_old', 'userdata', 'config', 'logs', 'appcache', 'local.vdf']);
 
 export function rootConfEntries(config, { home = os.homedir() } = {}) {
     const wanted = [
@@ -182,7 +183,7 @@ export function hostSteamRoot({ home = os.homedir(), ready = (dir) => fs.existsS
     return null;
 }
 
-export function copySteamSeed(source, target) {
+export function copySteamSeed(source, target, { blockUpdates = false } = {}) {
     fs.mkdirSync(target, { recursive: true, mode: 0o755 });
     for (const entry of fs.readdirSync(source)) {
         if (SEED_EXCLUDES.includes(entry))
@@ -192,4 +193,6 @@ export function copySteamSeed(source, target) {
     const steamapps = path.join(target, 'steamapps');
     fs.rmSync(steamapps, { force: true });
     fs.symlinkSync(fs.realpathSync(path.join(source, 'steamapps')), steamapps);
+    if (blockUpdates)
+        blockSteamUpdates(target);
 }

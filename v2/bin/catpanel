@@ -17,7 +17,7 @@ import { PASSWORD_MIN_CHARS, SessionStore, passwordProblem, readAuthFile, revoke
 import { legacyQueryResult } from '../lib/ipc.js';
 import { rootHelperNeeds, runPreflight } from '../lib/preflight.js';
 import { DEFAULT_IPCD, REPO_ROOT, ROOT_CONF, needsBuild, REPO_HELPER, SUDOERS_FILE, NETWORK_MODES, SETUP_PORT, accountsDefault, commandLink, configChanges, copySteamSeed, ensureIpcd, hostSteamRoot, networkMode, parseBots, parsePort, rootConfBody, rootConfEntries, rootSteps, setupConfig, sudoersRule, writeConfigFile } from '../lib/setup.js';
-import { steamRootReady, vguiVersionProblem } from '../lib/steam.js';
+import { STEAM_UPDATE_BLOCK, blockSteamUpdates, steamInstalledVersion, steamRootReady, updatesBlocked, vguiVersionProblem } from '../lib/steam.js';
 import { cathookLibraryCandidates, resolveCathookLibrary } from '../lib/game.js';
 import { checkHelperFile } from '../lib/rootctl.js';
 import { tf2InstallReady } from '../lib/home.js';
@@ -1583,25 +1583,44 @@ function planRootConf(config, batch) {
 
 function planSeed(config, batch) {
     const target = config.steam.shared_root;
+    const wanted = config.steam.vgui ? config.steam.vgui_target_version : null;
     if (steamRootReady(target)) {
-        const vgui = vguiVersionProblem(config, [target]);
-        row('Steam', `${target} is ready${vgui ? `; ${vgui}` : ''}`);
+        const version = steamInstalledVersion([path.join(target, 'package')])?.version ?? 'unknown';
+        let block = '';
+        if (wanted && updatesBlocked(target)) {
+            block = ', updates blocked by steam.cfg';
+        } else if (wanted && writableDirectory(target)) {
+            blockSteamUpdates(target);
+            block = '; added the update block to steam.cfg';
+        } else if (wanted) {
+            batch.add(`block Steam client updates in ${path.join(target, 'steam.cfg')}`, [[batch.sudo, 'install', '-m', '0644', batch.file('steam.cfg', `${STEAM_UPDATE_BLOCK.join('\n')}\n`), path.join(target, 'steam.cfg')]]);
+            block = '; the update block goes into steam.cfg in the root step';
+        }
+        const problem = vguiVersionProblem(config, [target]);
+        row('Steam', `${target}: build ${version}${wanted && version === wanted ? ' (the VGUI client)' : ''}${block}${problem ? `; ${problem}` : ''}`);
         return null;
     }
     const source = hostSteamRoot();
     if (!source) {
         row('Steam', `${target} is missing, and there is no Steam in ~/.steam/steam or ~/.local/share/Steam to copy; install Steam, log in once, then run setup again`);
-        return null;
+        return { failed: true };
+    }
+    const hostVersion = steamInstalledVersion([path.join(source, 'package')])?.version ?? 'unknown';
+    if (wanted && hostVersion !== wanted) {
+        row('Steam', `${target} is missing. The bots need the VGUI Steam client, build ${wanted}, and your own Steam (${source}) is build ${hostVersion}, so copying it would not do. Put a copy of ${target} back from a backup or from a machine that has it, then run setup again.`);
+        return { failed: true };
     }
     if (!fs.existsSync(target) && !writableDirectory(path.dirname(target))) {
         const user = os.userInfo();
         batch.add(`create ${target} for the shared Steam, owned by you`, [[batch.sudo, 'install', '-d', '-o', String(user.uid), '-g', String(user.gid), '-m', '0755', target]]);
     }
-    row('Steam', `${target} is missing; copied from ${source} after the root step (about 1 GB, without steamapps, userdata, config, logs and appcache)`);
+    row('Steam', `${target} is missing; copied from ${source} (build ${hostVersion}) after the root step, without steamapps, userdata, config, logs, appcache and local.vdf${wanted ? ', with updates blocked' : ''}`);
     return { source, target };
 }
 
 function copySeed(config, seed) {
+    if (seed?.failed)
+        return false;
     if (!seed)
         return true;
     if (!fs.existsSync(seed.target) && !writableDirectory(path.dirname(seed.target))) {
@@ -1609,7 +1628,7 @@ function copySeed(config, seed) {
         return false;
     }
     console.log(`  copying ${seed.source} to ${seed.target}...`);
-    copySteamSeed(seed.source, seed.target);
+    copySteamSeed(seed.source, seed.target, { blockUpdates: Boolean(config.steam.vgui) });
     const vgui = vguiVersionProblem(config, [seed.target]);
     row('Steam', `copied to ${seed.target}${vgui ? `; ${vgui}` : ''}`);
     return steamRootReady(seed.target);

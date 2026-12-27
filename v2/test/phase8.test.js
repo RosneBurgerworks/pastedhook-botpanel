@@ -153,3 +153,32 @@ test('the gdb report: coredumpctl info, dump and gdb --batch on the core, the co
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('the shared Steam seed: the update block in steam.cfg, and a copy that leaves out local.vdf and the private folders and links steamapps back', async () => {
+    const { blockSteamUpdates, updatesBlocked } = await import('../lib/steam.js');
+    const { copySteamSeed } = await import('../lib/setup.js');
+    const dir = tmp();
+    try {
+        const source = path.join(dir, 'Steam');
+        for (const sub of ['ubuntu12_32', 'package', 'userdata/1/config', 'steamapps/common', 'config', 'logs', 'appcache'])
+            fs.mkdirSync(path.join(source, sub), { recursive: true });
+        fs.writeFileSync(path.join(source, 'steam.sh'), '#!/bin/sh\n', { mode: 0o755 });
+        fs.writeFileSync(path.join(source, 'local.vdf'), '"MachineUserConfigStore" { "ConnectCache" { "a" "made-up" } }\n');
+        fs.writeFileSync(path.join(source, 'package', 'steam_client_ubuntu12.manifest'), '"ubuntu12" { "version" "1689034492" }\n');
+        fs.symlinkSync('steam.sh', path.join(source, 'link.sh'));
+        const target = path.join(dir, 'shared');
+        copySteamSeed(source, target, { blockUpdates: true });
+        assert.deepEqual(fs.readdirSync(target).sort(), ['link.sh', 'package', 'steam.cfg', 'steam.sh', 'steamapps', 'ubuntu12_32']);
+        assert.equal(fs.readlinkSync(path.join(target, 'link.sh')), 'steam.sh', 'links are copied as links');
+        assert.equal(fs.readlinkSync(path.join(target, 'steamapps')), fs.realpathSync(path.join(source, 'steamapps')));
+        assert.equal(fs.statSync(path.join(target, 'steam.sh')).mode & 0o777, 0o755);
+        assert.ok(updatesBlocked(target));
+        fs.writeFileSync(path.join(target, 'steam.cfg'), 'SomethingElse=1\nBootStrapperInhibitAll=disable\n');
+        assert.equal(updatesBlocked(target), false);
+        blockSteamUpdates(target);
+        assert.equal(fs.readFileSync(path.join(target, 'steam.cfg'), 'utf8'), 'SomethingElse=1\nBootStrapperInhibitAll=Enable\nBootStrapperForceSelfUpdate=False\n');
+        assert.ok(updatesBlocked(target));
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

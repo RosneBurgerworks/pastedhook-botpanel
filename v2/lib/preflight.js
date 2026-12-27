@@ -12,7 +12,7 @@ import { tf2InstallReady, LEGACY_IPC_SEGMENT, STEAM_SDK64_SOURCES } from './home
 import { findExecutable, resolveUplink } from './network.js';
 import { botName } from './paths.js';
 import { checkHelperFile } from './rootctl.js';
-import { steamRootReady, steamRuntimeScript, vguiVersionProblem } from './steam.js';
+import { steamRootReady, steamRuntimeScript, updatesBlocked, vguiVersionProblem } from './steam.js';
 
 export const STEAMAPPS_TARGET = '/opt/steamapps';
 
@@ -312,7 +312,13 @@ export async function runPreflight(config, { botId = 1, mode = 'real', host = {}
         add('steam_seed', ['fail', `${config.steam.shared_root} lacks steam.sh, ubuntu12_32/steam or ubuntu12_32/steam-runtime/run.sh`]);
     else
         add('steam_seed', sdk64 ? ['ok', `${config.steam.shared_root} is a ready Steam install with a 64-bit steamclient.so`] : ['fail', `${config.steam.shared_root} has no linux64/steamclient.so or ubuntu12_64/steamclient.so, which TF2 loads from ~/.steam/sdk64`]);
-    add('steam_vgui', config.steam.vgui ? (vguiVersionProblem(config, [config.steam.shared_root]) ? ['warn', vguiVersionProblem(config, [config.steam.shared_root])] : ['ok', `the shared Steam is build ${config.steam.vgui_target_version}, the VGUI client`]) : ['ok', 'steam.vgui is off']);
+    const vguiProblem = config.steam.vgui ? vguiVersionProblem(config, [config.steam.shared_root]) : null;
+    if (!config.steam.vgui)
+        add('steam_vgui', ['ok', 'steam.vgui is off']);
+    else if (vguiProblem)
+        add('steam_vgui', ['warn', vguiProblem]);
+    else
+        add('steam_vgui', updatesBlocked(config.steam.shared_root) ? ['ok', `the shared Steam is build ${config.steam.vgui_target_version}, the VGUI client, and its steam.cfg blocks updates`] : ['warn', `the shared Steam is build ${config.steam.vgui_target_version}, but its steam.cfg does not block updates, so it can update itself to the new client; catpanel setup adds the block`]);
     const tf2 = tf2Check(config, system);
     add('tf2', tf2.result);
     add('tf2_libraries', await librariesCheck(config, system));
