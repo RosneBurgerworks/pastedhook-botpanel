@@ -8,7 +8,7 @@ import { botName } from './paths.js';
 import { IpcServer, matchPeers, readNspids, readProcTable } from './ipc.js';
 import { recordedBots } from './records.js';
 import { BanTracker } from './bans.js';
-import { MetricsSampler, readFullProcTable } from './metrics.js';
+import { MetricsSampler, memoryOf, readFullProcTable } from './metrics.js';
 import { accountFor, generationOf, noAccountText, setGeneration } from './generations.js';
 
 const RESTING = new Set(['idle', 'backoff', 'paused', 'auth_invalid', 'account_disabled']);
@@ -97,18 +97,32 @@ export function createBotSystem({ config, mode = 'real', extraEnv = {}, echo = n
     bans.start();
 
     const sampler = new MetricsSampler();
+    let memoryRunning = null;
+    async function sampleMemory(active, table) {
+        const due = active.filter((bot) => !bot.memory || Date.now() - bot.memory.at >= current.metrics.memory_interval_seconds * 1000).slice(0, 4);
+        for (const bot of due) {
+            const roots = { steam: bot.children.steam?.pid ?? null, game: bot.children.game?.pid ?? null };
+            const memory = await memoryOf(table, roots);
+            if (bot.children.steam?.pid === roots.steam && bot.children.game?.pid === roots.game)
+                bot.memory = memory;
+        }
+    }
     function sampleMetrics() {
         const active = [...runners.values()].filter((bot) => bot.processRoots().length);
         if (!active.length)
-            return;
+            return memoryRunning ?? Promise.resolve();
         let table;
         try {
             table = readFullProcTable();
         } catch {
-            return;
+            return memoryRunning ?? Promise.resolve();
         }
         for (const bot of active)
             bot.metrics = sampler.measure(table, bot.botId, { steam: bot.children.steam?.pid ?? null, game: bot.children.game?.pid ?? null });
+        memoryRunning ??= sampleMemory(active, table).catch(() => {}).finally(() => {
+            memoryRunning = null;
+        });
+        return memoryRunning;
     }
     const metricsTimer = current.metrics.interval_seconds > 0 ? setInterval(sampleMetrics, current.metrics.interval_seconds * 1000) : null;
     metricsTimer?.unref?.();

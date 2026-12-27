@@ -405,8 +405,9 @@ test('a TF2 crash writes a crash bundle: exit, masked command line, log tails an
         assert.equal(bot.status().last_crash.id, bundle.id);
         await bot.waitFor((state) => state.name === 'running' && state.attempt === 2, 60000);
         assert.ok(bot.status().metrics === null || typeof bot.status().metrics === 'object');
-        bots.sampleMetrics();
+        await bots.sampleMetrics();
         const metrics = bot.status().metrics;
+        assert.ok(metrics.total.pss_mb > 0 && metrics.memory_at, JSON.stringify(metrics));
         assert.ok(metrics.steam.processes >= 1 && metrics.steam.rss_mb >= 0, JSON.stringify(metrics));
         assert.ok(metrics.game.processes >= 1, JSON.stringify(metrics));
         bot.stop('crash bundle test done');

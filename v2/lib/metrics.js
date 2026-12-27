@@ -101,3 +101,36 @@ export class MetricsSampler {
         this.previous.delete(botId);
     }
 }
+
+export async function readPss(pid, procDir = '/proc') {
+    try {
+        const match = /^Pss:\s+([0-9]+) kB/m.exec(await fs.promises.readFile(path.join(procDir, String(pid), 'smaps_rollup'), 'utf8'));
+        return match ? Number(match[1]) : 0;
+    } catch {
+        return 0;
+    }
+}
+
+export async function memoryOf(table, { steam = null, game = null } = {}, { read = readPss, now = Date.now } = {}) {
+    const gamePids = game && table.has(game) ? processTree(table, game) : [];
+    const gameSet = new Set(gamePids);
+    const steamPids = steam && table.has(steam) ? processTree(table, steam).filter((pid) => !gameSet.has(pid)) : [];
+    const sum = async (pids) => {
+        if (!pids.length)
+            return null;
+        let kb = 0;
+        for (const pid of pids)
+            kb += await read(pid);
+        return Math.round(kb / 1024);
+    };
+    const steamMb = await sum(steamPids);
+    const gameMb = await sum(gamePids);
+    return { at: now(), steam: steamMb, game: gameMb, total: steamMb === null && gameMb === null ? null : (steamMb ?? 0) + (gameMb ?? 0) };
+}
+
+export function withMemory(metrics, memory) {
+    if (!metrics || !memory)
+        return metrics;
+    const part = (value, pss) => (value ? { ...value, pss_mb: pss } : value);
+    return { ...metrics, steam: part(metrics.steam, memory.steam), game: part(metrics.game, memory.game), total: part(metrics.total, memory.total), memory_at: new Date(memory.at).toISOString() };
+}

@@ -106,12 +106,13 @@ export function metricsText(metrics) {
     const total = metrics?.total;
     if (!total)
         return '-';
-    const memory = total.rss_mb >= 1024 ? `${(total.rss_mb / 1024).toFixed(1)} GB` : `${total.rss_mb} MB`;
+    const mb = total.pss_mb ?? total.rss_mb;
+    const memory = mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
     return total.cpu === null || total.cpu === undefined ? memory : `${memory} · ${Math.round(total.cpu)}%`;
 }
 
 export function metricsTitle(metrics) {
-    const part = (label, value) => (value ? `${label} ${value.rss_mb} MB${value.cpu === null ? '' : `, ${value.cpu}% CPU`}, ${value.processes} process(es), ${value.threads} threads` : '');
+    const part = (label, value) => (value ? `${label} ${value.pss_mb ?? value.rss_mb} MB${value.pss_mb === null || value.pss_mb === undefined ? ' (RSS)' : ` (RSS ${value.rss_mb} MB)`}${value.cpu === null ? '' : `, ${value.cpu}% CPU`}, ${value.processes} process(es), ${value.threads} threads` : '');
     return [part('Steam', metrics?.steam), part('TF2', metrics?.game)].filter(Boolean).join('; ');
 }
 

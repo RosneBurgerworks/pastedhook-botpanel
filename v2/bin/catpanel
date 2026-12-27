@@ -1071,7 +1071,7 @@ function metricsCell(metrics) {
     const total = metrics?.total;
     if (!total)
         return '-';
-    return `${total.rss_mb} MB${total.cpu === null || total.cpu === undefined ? '' : ` ${Math.round(total.cpu)}%`}`;
+    return `${total.pss_mb ?? total.rss_mb} MB${total.cpu === null || total.cpu === undefined ? '' : ` ${Math.round(total.cpu)}%`}`;
 }
 
 async function commandGo(options) {

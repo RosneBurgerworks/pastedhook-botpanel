@@ -165,7 +165,8 @@ export const SCHEMA = [
     opt('crash.keep_cores', 'integer', 2, 'Core files kept per bot (in the newest bundles) when game.core_dumps is on.', { min: 0, max: 100 }),
     opt('crash.log_lines', 'integer', 400, 'Lines of the game and Steam logs a crash bundle keeps.', { min: 10, max: 100000 }),
 
-    opt('metrics.interval_seconds', 'integer', 5, 'How often the daemon reads the memory (RSS), threads and CPU of each bot\'s Steam and TF2 processes from /proc; 0 turns it off.', { min: 0, max: 3600 }),
+    opt('metrics.interval_seconds', 'integer', 5, 'How often the daemon reads the CPU, threads and RSS of each bot\'s Steam and TF2 processes from /proc; 0 turns metrics off.', { min: 0, max: 3600 }),
+    opt('metrics.memory_interval_seconds', 'integer', 30, 'How often each bot\'s memory is read as PSS from /proc/<pid>/smaps_rollup, at most four bots per metrics tick. PSS splits shared pages between the processes that share them, so the twelve steamwebhelpers of a Steam count their common libraries once; RSS added up counts them twelve times. The panel shows PSS, with RSS in the tooltip.', { min: 5, max: 3600 }),
 
     opt('ban_tracker.enabled', 'boolean', false, 'Check the Steam accounts of running bots for bans, one bot every interval_seconds, as the old panel\'s Account ban tracker box did. With a Steam Web API key (api_key_file) it asks GetPlayerBans and GetPlayerSummaries; without one, or when the API fails, it reads the public profile page. A ban today, a new ban since the first check of that account, or a profile missing on two checks counts as confirmed. Settable from the UI.'),
     opt('ban_tracker.advance_generation', 'boolean', true, 'On a confirmed ban, move the bot to its next accounts generation (the same line of the next accounts file) and restart it, as the old panel did; when that file has no line for the bot, it is stopped. Off: only report the ban. Settable from the UI.'),

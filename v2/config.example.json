@@ -179,7 +179,8 @@
     "log_lines": 400
   },
   "metrics": {
-    "interval_seconds": 5
+    "interval_seconds": 5,
+    "memory_interval_seconds": 30
   },
   "ban_tracker": {
     "enabled": false,

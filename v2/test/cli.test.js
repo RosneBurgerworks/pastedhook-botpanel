@@ -211,7 +211,7 @@ test('catpanel setup --yes writes the config, makes the accounts file private, s
     const written = JSON.parse(fs.readFileSync(w.configFile, 'utf8'));
     assert.deepEqual(written.network, { isolate: true, require_vpn: false });
     assert.deepEqual(written.bots, { autostart: [1, 2], real_launch: true, count: 2 });
-    assert.equal(written.web.port, 7656);
+    assert.ok(written.web.port >= 7656 && written.web.port < 7676, `the first free port from 7656, not ${written.web.port}`);
     assert.equal(written.paths.accounts_file, w.accounts);
     assert.deepEqual(written.log, { debug: true }, 'keys setup does not manage are kept');
     assert.equal(fs.statSync(w.accounts).mode & 0o777, 0o600);

@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { validateConfig } from '../lib/config.js';
 import { parseVdf, setVdfPath, stringifyVdf } from '../lib/vdf.js';
 import { localConfigFiles, steamLaunchOptions, tf2Script, writeTf2LaunchOptions, applaunchScript } from '../lib/game.js';
-import { MetricsSampler, parseProcStat, findInTree } from '../lib/metrics.js';
+import { MetricsSampler, parseProcStat, findInTree, memoryOf, withMemory } from '../lib/metrics.js';
+import { metricsText, metricsTitle } from '../web/view.js';
 import { bundleId, findCoredumpPid, gdbReport, listBundles, pruneBundles, readBundle, tailLines, validBundleId, writeBundle } from '../lib/crash.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'catpanel-phase8-'));
@@ -65,7 +66,7 @@ test('Steam launch mode: the launch options run the direct-mode script through b
     }
 });
 
-test('metrics: /proc stat fields, Steam and TF2 trees apart, CPU from the tick difference', () => {
+test('metrics: /proc stat fields, Steam and TF2 trees apart, CPU from the tick difference, memory as PSS', async () => {
     const line = (pid, comm, ppid, utime, threads, rss) => `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1 0 0 0 0 0 ${utime} 0 0 0 20 0 ${threads} 0 5000 1000 ${rss}`;
     assert.deepEqual(parseProcStat(line(10, 'tf (x) y', 1, 300, 12, 2560)), { pid: 10, comm: 'tf (x) y', state: 'S', ppid: 1, pgrp: 10, utime: 300, stime: 0, threads: 12, starttime: 5000, rss: 2560 });
     const table = (ticks) => new Map([
@@ -86,6 +87,16 @@ test('metrics: /proc stat fields, Steam and TF2 trees apart, CPU from the tick d
     assert.deepEqual(second.total, { rss_mb: 1150, cpu: 55 });
     now = 20000;
     assert.equal(sampler.measure(table({ steam: 200, game: 1600 }), 1, { steam: 100, game: 999 }).game, null, 'a TF2 that is gone has no numbers');
+    const pss = { 100: 200 * 1024, 101: 30 * 1024, 200: 900 * 1024 };
+    const memory = await memoryOf(table({ steam: 0, game: 0 }), { steam: 100, game: 200 }, { read: async (pid) => pss[pid], now: () => 5 });
+    assert.deepEqual(memory, { at: 5, steam: 230, game: 900, total: 1130 });
+    const shown = withMemory(second, memory);
+    assert.equal(shown.total.pss_mb, 1130);
+    assert.equal(shown.total.rss_mb, 1150);
+    assert.equal(metricsText(shown), '1.1 GB · 55%');
+    assert.equal(metricsText(second), '1.1 GB · 55%');
+    assert.match(metricsTitle(shown), /^Steam 230 MB \(RSS 150 MB\), 5% CPU, 2 process\(es\), 40 threads; TF2 900 MB \(RSS 1000 MB\), 50% CPU/);
+    assert.equal(withMemory(null, memory), null);
 });
 
 test('crash bundles: ids sort by time, retention keeps the newest and only the newest cores, tails and reads', () => {

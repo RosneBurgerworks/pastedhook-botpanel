@@ -7,7 +7,7 @@ import { accountFor, generationOf, noAccountText } from './generations.js';
 import { readWebhook, discordLines, relaysChat, webhookMasks } from './discord.js';
 import { maskText } from './secrets.js';
 import { capText, pruneBundles, queueGdbReport, tailLines, writeBundle } from './crash.js';
-import { findInTree, parseProcStat, readFullProcTable } from './metrics.js';
+import { findInTree, parseProcStat, readFullProcTable, withMemory } from './metrics.js';
 import { applaunchScript, steamLaunchOptions, writeTf2LaunchOptions } from './game.js';
 import { bashDoubleQuoteEscape } from './shell.js';
 import { prepareBotHome, tf2InstallReady } from './home.js';
@@ -81,6 +81,7 @@ export class BotRunner extends EventEmitter {
         this.gameArgv = null;
         this.steamArgv = null;
         this.metrics = null;
+        this.memory = null;
         this.lastCrash = null;
         this.findTimer = null;
         this.uplink = null;
@@ -152,7 +153,7 @@ export class BotRunner extends EventEmitter {
             ipc: summarizePeer(this.ipcPeer),
             home: this.home?.home ?? null,
             account: this.accountView(),
-            metrics: this.metrics,
+            metrics: withMemory(this.metrics, this.memory),
             last_crash: this.lastCrash,
             logs: { structured: this.logger.file, steam: this.raw.steam.file, game: this.raw.game.file }
         };
@@ -806,6 +807,7 @@ export class BotRunner extends EventEmitter {
         clearInterval(this.findTimer);
         this.findTimer = null;
         this.metrics = null;
+        this.memory = null;
         for (const kind of ['steam', 'game']) {
             this.tails[kind]?.stop();
             this.tails[kind] = null;
